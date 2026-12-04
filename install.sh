@@ -84,7 +84,6 @@ LOG_DIR="/var/log/hashem"
 mask_sensitive() {
     local text="$1"
     echo "$text" | sed -E \
-        -e 's/(hsh1_[^_]+_[0-9]+_[^_]+_[^_]+_)[A-Za-z0-9_-]{8,128}/\1[MASKED_TOKEN]/g' \
         -e 's/(auth\.token[[:space:]]*=[[:space:]]*")[^"]+/\1[MASKED_TOKEN]/g' \
         -e 's/(token[[:space:]]*=[[:space:]]*")[^"]+/\1[MASKED_TOKEN]/g' \
         -e 's/(--token[[:space:]]+)[A-Za-z0-9_-]{16,128}/\1[MASKED_TOKEN]/g' \
@@ -308,7 +307,6 @@ diagnose_port_process() {
 ensure_port_available() {
     local port=$1
     local purpose=${2:-"Required port"}
-    local is_bundle=${3:-0}
     # $4: if set to "warn-only", non-interactive mode will warn but not fail.
     # Proxy ports on Foreign are declared in frpc config as localPort —
     # frpc never binds them itself (Marzban/X-UI owns them), so a conflict
@@ -330,11 +328,7 @@ ensure_port_available() {
         echo "  1) Retry (after stopping conflicting process)"
         echo "  2) Diagnose process"
         echo "  3) Cancel"
-        if [[ "$is_bundle" -ne 1 ]]; then
-            echo "  4) Choose another port"
-        else
-            echo "  4) Explicitly choose another port (override bundle)"
-        fi
+        echo "  4) Choose another port"
         read -p "Select option [1-4]: " P_OPT
         case "$P_OPT" in
             1)
@@ -359,46 +353,6 @@ ensure_port_available() {
     echo "$port"
     return 0
 }
-
-cli_bundle_inspect() {
-    local BUNDLE="" SHOW_TOKEN=0
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --show-token|-s) SHOW_TOKEN=1; shift ;;
-            hsh1_*) BUNDLE="$1"; shift ;;
-            *) BUNDLE="$1"; shift ;;
-        esac
-    done
-    if [[ -z "$BUNDLE" ]]; then
-        read -p "Enter setup bundle (hsh1_...): " BUNDLE
-    fi
-    if ! bundle_parse "$BUNDLE"; then
-        echo -e "${RED}[!] Invalid bundle format. Expected: hsh1_<IRAN_PUB>_<FRP_PORT>_<IRAN_GRE>_<FOREIGN_GRE>_<TOKEN>[_<PORTS>][_fou<P1>-<P2>]${NC}"
-        return 1
-    fi
-    
-    local DISP_TOKEN="******************************** (Masked, pass --show-token to reveal)"
-    if [[ "$SHOW_TOKEN" -eq 1 ]]; then
-        DISP_TOKEN="$B_TOKEN"
-    fi
-    
-    echo -e "\n${CYAN}=============================================================="
-    echo "                 HASHEM TUNNEL BUNDLE INSPECT"
-    echo -e "==============================================================${NC}"
-    echo -e "Bundle Version:        ${GREEN}hsh1${NC}"
-    echo -e "Iran Public IP:        ${CYAN}${B_IRAN_PUB}${NC}"
-    echo -e "FRP Server Port:       ${CYAN}${B_FRP_PORT}${NC} (serverPort / bindPort)"
-    echo -e "Iran GRE Internal IP:  ${CYAN}${B_IRAN_GRE}${NC}"
-    echo -e "Foreign GRE IP:        ${CYAN}${B_FOREIGN_GRE}${NC}"
-    echo -e "Reverse Proxy Ports:   ${CYAN}${B_PORTS:-None (Manual configuration)}${NC}"
-    echo -e "Forwards:              ${CYAN}$([[ "$B_ENGINE" == frp || "$B_UDP" == 1 ]] && echo "TCP and UDP" || echo "TCP")${NC}"
-    echo -e "FOU UDP Ports:         ${CYAN}${B_FOU_P1}, ${B_FOU_P2}${NC}"
-    echo -e "Auth Token:            ${YELLOW}${DISP_TOKEN}${NC}"
-    echo -e "Source of Truth:       ${GREEN}Enforced on Foreign Server${NC}"
-    echo -e "${CYAN}==============================================================${NC}\n"
-    return 0
-}
-
 
 # ---- Performance Configuration (/etc/gre-panel/perf.json) ----
 init_perf_json() {
@@ -1594,137 +1548,6 @@ except Exception:
     echo "$NEXT"
 }
 
-# ---- setup bundle: one readable string with everything foreign needs ----
-# Format: hsh1_<IRAN_PUB>_<FRP_PORT>_<IRAN_GRE>_<FOREIGN_GRE>_<TOKEN>[_<PORTS>][_fou<P1>-<P2>]
-# Format: bh1_<IRAN_PUB>_<BH_PORT>_<TRANSPORT>_<TOKEN>[_<PORTS>]
-# Format: gh1_<IRAN_PUB>_<BH_PORT>_<IRAN_GRE>_<FOREIGN_GRE>_<TRANSPORT>_<TOKEN>[_<PORTS>]
-BUNDLE_PREFIX="hsh1_"
-BUNDLE_PREFIX_BACKHAUL="bh1_"
-BUNDLE_PREFIX_GRE_BACKHAUL="gh1_"
-
-bundle_make() { # $1=iran_pub $2=frp_port $3=iran_gre $4=foreign_gre $5=token [$6="p1 p2"] [$7="p1-p2"] [$8=transport]
-    local IRAN_PUB=$1 FRP_PORT=$2 IRAN_GRE=$3 FOREIGN_GRE=$4 TOKEN=$5 PORTS_SP=${6:-} FOU_ARG=${7:-} FRP_TRANS=${8:-}
-    local PORTS_DASH=""
-    if [[ -n "$PORTS_SP" ]]; then
-        PORTS_DASH=$(echo "$PORTS_SP" | xargs | tr ' ' '-')
-    fi
-    if [[ -z "$FOU_ARG" ]]; then
-        local P1 P2
-        read -r P1 P2 <<< "$(carrier_get_fou_ports 2>/dev/null || echo '443 55555')"
-        FOU_ARG="${P1}-${P2}"
-    fi
-    local TR_SUFFIX=""
-    if [[ -n "$FRP_TRANS" && "$FRP_TRANS" != "tcp" ]]; then
-        TR_SUFFIX="_tr-${FRP_TRANS}"
-    fi
-    if [[ -n "$PORTS_DASH" ]]; then
-        echo "${BUNDLE_PREFIX}${IRAN_PUB}_${FRP_PORT}_${IRAN_GRE}_${FOREIGN_GRE}_${TOKEN}_${PORTS_DASH}_fou${FOU_ARG}${TR_SUFFIX}"
-    else
-        echo "${BUNDLE_PREFIX}${IRAN_PUB}_${FRP_PORT}_${IRAN_GRE}_${FOREIGN_GRE}_${TOKEN}__fou${FOU_ARG}${TR_SUFFIX}"
-    fi
-}
-
-bundle_make_backhaul() { # $1=iran_pub $2=bh_port $3=transport $4=token [$5="ports"]
-    local IRAN_PUB=$1 BH_PORT=$2 TRANSPORT=${3:-tcpmux} TOKEN=$4 PORTS=${5:-}
-    TRANSPORT=$(backhaul_bundle_transport "$TRANSPORT")
-    local P_STR=""
-    if [[ -n "$PORTS" ]]; then
-        P_STR=$(echo "$PORTS" | tr ' ' ',' | tr -s ',')
-    fi
-    if [[ -n "$P_STR" ]]; then
-        echo "${BUNDLE_PREFIX_BACKHAUL}${IRAN_PUB}_${BH_PORT}_${TRANSPORT}_${TOKEN}_${P_STR}"
-    else
-        echo "${BUNDLE_PREFIX_BACKHAUL}${IRAN_PUB}_${BH_PORT}_${TRANSPORT}_${TOKEN}"
-    fi
-}
-
-bundle_make_gre_backhaul() { # $1=iran_pub $2=bh_port $3=iran_gre $4=foreign_gre $5=transport $6=token [$7="ports"]
-    local IRAN_PUB=$1 BH_PORT=$2 IRAN_GRE=$3 FOREIGN_GRE=$4 TRANSPORT=${5:-tcpmux} TOKEN=$6 PORTS=${7:-}
-    TRANSPORT=$(backhaul_bundle_transport "$TRANSPORT")
-    local P_STR=""
-    if [[ -n "$PORTS" ]]; then
-        P_STR=$(echo "$PORTS" | tr ' ' ',' | tr -s ',')
-    fi
-    if [[ -n "$P_STR" ]]; then
-        echo "${BUNDLE_PREFIX_GRE_BACKHAUL}${IRAN_PUB}_${BH_PORT}_${IRAN_GRE}_${FOREIGN_GRE}_${TRANSPORT}_${TOKEN}_${P_STR}"
-    else
-        echo "${BUNDLE_PREFIX_GRE_BACKHAUL}${IRAN_PUB}_${BH_PORT}_${IRAN_GRE}_${FOREIGN_GRE}_${TRANSPORT}_${TOKEN}"
-    fi
-}
-
-bundle_parse() {
-    local IN=$1
-    if [[ "$IN" == ${BUNDLE_PREFIX_BACKHAUL}* ]]; then
-        B_ENGINE="backhaul"; B_IRAN_PUB=""; B_FRP_PORT=""; B_TRANSPORT="tcpmux"; B_TOKEN=""; B_PORTS=""; B_UDP=0
-        local rest=${IN#${BUNDLE_PREFIX_BACKHAUL}}
-        local a b c d e
-        IFS=_ read -r a b c d e <<<"$rest"
-        [[ -n "$a" && -n "$b" && -n "$c" && -n "$d" ]] || return 1
-        is_valid_ip_any "$a" || return 1
-        is_valid_port "$b" || return 1
-        [[ ${#d} -ge 1 && ${#d} -le 128 ]] || return 1
-        B_IRAN_PUB="$a"
-        B_FRP_PORT="$((10#$b))"
-        B_TRANSPORT="${c%%+udp*}"; [[ "$c" == *+udp* ]] && { B_UDP=1; BH_ACCEPT_UDP=1; BH_UDP_PORT=${c##*+udp}; }
-        B_TOKEN="$d"
-        B_PORTS="${e:-}"
-        return 0
-    elif [[ "$IN" == ${BUNDLE_PREFIX_GRE_BACKHAUL}* ]]; then
-        B_ENGINE="gre-backhaul"; B_IRAN_PUB=""; B_FRP_PORT=""; B_IRAN_GRE=""; B_FOREIGN_GRE=""; B_TRANSPORT="tcpmux"; B_TOKEN=""; B_PORTS=""; B_UDP=0
-        local rest=${IN#${BUNDLE_PREFIX_GRE_BACKHAUL}}
-        local a b c d e f g
-        IFS=_ read -r a b c d e f g <<<"$rest"
-        [[ -n "$a" && -n "$b" && -n "$c" && -n "$d" && -n "$e" && -n "$f" ]] || return 1
-        is_valid_ip "$a" || return 1
-        is_valid_port "$b" || return 1
-        is_valid_ip "$c" || return 1
-        is_valid_ip "$d" || return 1
-        [[ ${#f} -ge 1 && ${#f} -le 128 ]] || return 1
-        B_IRAN_PUB="$a"
-        B_FRP_PORT="$((10#$b))"
-        B_IRAN_GRE="$c"
-        B_FOREIGN_GRE="$d"
-        B_TRANSPORT="${e%%+udp*}"; [[ "$e" == *+udp* ]] && { B_UDP=1; BH_ACCEPT_UDP=1; BH_UDP_PORT=${e##*+udp}; }
-        B_TOKEN="$f"
-        B_PORTS="${g:-}"
-        return 0
-    fi
-    B_ENGINE="frp"; B_IRAN_PUB=""; B_FRP_PORT=""; B_IRAN_GRE=""; B_FOREIGN_GRE=""; B_TOKEN=""; B_PORTS=""; B_TRANSPORT="tcp"; B_UDP=0; B_FOU_P1=443; B_FOU_P2=55555
-    local rest a b c d e f g h
-    [[ "$IN" == ${BUNDLE_PREFIX}* ]] || return 1
-    rest=${IN#${BUNDLE_PREFIX}}
-    IFS=_ read -r a b c d e f g h <<<"$rest"
-    [[ -n "$a" && -n "$b" && -n "$c" && -n "$d" && -n "$e" ]] || return 1
-    is_valid_ip "$a" || return 1
-    is_valid_port "$b" || return 1
-    is_valid_ip "$c" || return 1
-    is_valid_ip "$d" || return 1
-    [[ ${#e} -ge 1 && ${#e} -le 128 ]] || return 1
-    local CLEANED="" p
-    if [[ -n "${f:-}" && "$f" != fou* && "$f" != tr-* ]]; then
-        for p in $(echo "$f" | tr -- '-,' '  '); do
-            is_valid_port "$p" && CLEANED="$CLEANED $((10#$p))"
-        done
-        CLEANED=$(echo "$CLEANED" | xargs)
-        [[ -n "$CLEANED" ]] || return 1
-    fi
-    local FOU_RAW=""
-    for seg in "$f" "$g" "$h"; do
-        if [[ "$seg" == tr-* ]]; then
-            B_TRANSPORT="${seg#tr-}"
-        elif [[ "$seg" == fou* ]]; then
-            FOU_RAW="$seg"
-        fi
-    done
-    if [[ -n "$FOU_RAW" ]]; then
-        local FP1 FP2
-        IFS=- read -r FP1 FP2 <<< "${FOU_RAW#fou}"
-        is_valid_port "$FP1" && B_FOU_P1=$((10#$FP1))
-        is_valid_port "$FP2" && B_FOU_P2=$((10#$FP2))
-    fi
-    B_IRAN_PUB=$a; B_FRP_PORT=$((10#$b)); B_IRAN_GRE=$c; B_FOREIGN_GRE=$d; B_TOKEN=$e; B_PORTS=$CLEANED
-    return 0
-}
 prompt_ip() { # $1=varname $2=label $3=default (empty = required)
     local __var=$1 __label=$2 __def=$3 __in
     while true; do
@@ -1763,12 +1586,11 @@ prompt_token() { # $1=varname $2=label $3=default (empty accepts default)
     while true; do
         read -p "$__label [Press Enter for: $__def]: " __in
         __in="${__in:-$__def}"
-        if [[ "$__in" == *"_"* ]]; then
-            echo -e "${RED}[!] Token cannot contain underscores ('_') as it breaks the bundle format.${NC}"
-        else
+        if [[ -n "$__in" ]]; then
             printf -v "$__var" '%s' "$__in"
             return 0
         fi
+        echo -e "${RED}[!] Token cannot be empty.${NC}"
     done
 }
 
@@ -2923,7 +2745,7 @@ backhaul_is_v2() {
 BACKHAUL_TRANSPORTS="tcp tcpmux ws wss wsmux wssmux udp"
 backhaul_transport_ok() { [[ -n "$1" && " $BACKHAUL_TRANSPORTS " == *" $1 "* ]]; }
 
-# UDP forwarding (BH_ACCEPT_UDP=1, set by --udp, the menu or a bundle). The tcp
+# UDP forwarding (BH_ACCEPT_UDP=1, set by --udp or the menu). The tcp
 # transport carries it inside the tunnel (accept_udp); the core ignores
 # accept_udp on tcpmux and the ws family, so those get a UDP companion below.
 backhaul_udp_wanted() { [[ "${BH_ACCEPT_UDP:-0}" == "1" && "$1" == "tcp" ]]; }
@@ -2932,7 +2754,7 @@ backhaul_udp_wanted() { [[ "${BH_ACCEPT_UDP:-0}" == "1" && "$1" == "tcp" ]]; }
 # TCP-only tunnel, same token and same ports. The v0.7.2 core opens the udp
 # transport's control channel on TCP, so the companion has its own control
 # port (BH_UDP_PORT: the first free one after the tunnel's port on the Iran
-# side; the bundle carries it to the foreign side). Its unit
+# side; the foreign-side setup wizard asks for the matching values). Its unit
 # backhaul-udp-<name> is PartOf the main unit, so every start, stop and restart
 # of the tunnel takes it along, and it rebuilds its config from the main one on
 # each start (ExecCondition), so any change of the main config reaches it.
@@ -3008,9 +2830,8 @@ backhaul_udp_on() {
 
 # backhaul_udp_apply UNIT CONF: after the main unit is written, adds the UDP
 # companion when it is wanted (BH_ACCEPT_UDP and a TCP-only transport) and
-# removes it otherwise. The control port is BH_UDP_PORT (from the bundle), the
-# one the companion already has, or the first free one after the tunnel's;
-# BH_UDP_PORT holds it afterwards for the bundle.
+# removes it otherwise. The control port is BH_UDP_PORT, the one the
+# companion already has, or the first free one after the tunnel's.
 backhaul_udp_apply() {
     local unit=$1 conf=$2 d="${HASHEM_SYSTEMD_DIR:-/etc/systemd/system}" u out tr port
     tr=$(backhaul_conf_transport "$conf")
@@ -3026,7 +2847,7 @@ backhaul_udp_apply() {
         if [[ "$unit" == backhaul-server* ]]; then
             port=$(backhaul_udp_pick_port "$(backhaul_conf_port "$conf")")
         else
-            port=$(( $(backhaul_conf_port "$conf") + 1 ))  # a bundle without the port: the Iran default
+            port=$(( $(backhaul_conf_port "$conf") + 1 ))  # fallback when no Iran-side UDP port was supplied
         fi
     fi
     BH_UDP_PORT=$port
@@ -3056,12 +2877,6 @@ UNIT
         hashem_ufw_allow "${port}/tcp" "${port}/udp"
     fi
     echo -e "${CYAN}[*] UDP: ${u} carries the UDP of the same ports on control port ${port}.${NC}"
-}
-
-# backhaul_bundle_transport TRANSPORT: the transport field of a bundle;
-# "+udp<PORT>" tells the foreign side to forward UDP too, on that control port.
-backhaul_bundle_transport() {
-    if [[ "${BH_ACCEPT_UDP:-0}" == "1" && "$1" != "udp" ]]; then echo "${1}+udp${BH_UDP_PORT:-}"; else echo "$1"; fi
 }
 
 # backhaul_ports_normalize "443 2083, 10000-10050:443" prints the entries the
@@ -3289,7 +3104,7 @@ backhaul_wait_link() {
             esac
         done < <(journalctl -u "$unit" --since "$since" --no-pager -o cat 2>/dev/null)
         if (( mismatch )); then
-            BH_LINK_ERR="the transport differs from the Iran side (e.g. tcp vs tcpmux): set it up again from the Iran bundle"
+            BH_LINK_ERR="the transport differs from the Iran side (e.g. tcp vs tcpmux): set it up again with the same Iran-side transport"
             return 1
         fi
         if (( eof >= 3 )); then
@@ -4342,10 +4157,15 @@ EOF
     fi
     echo "=============================================================="
 
-    local BUNDLE_OUT
-    BUNDLE_OUT=$(bundle_make "$IP_IRAN" "$BIND_PORT" "$LOCAL_GRE" "$PEER_GRE" "$TOKEN" "$PORTS_CLEANED" "" "$FRP_TRANSPORT")
-    echo -e "Setup Bundle:         ${CYAN}${BUNDLE_OUT}${NC}"
-    echo -e "BUNDLE:${BUNDLE_OUT}"
+    echo -e "\n${CYAN}Foreign client settings (enter these manually on the foreign server):${NC}"
+    echo -e "  Iran public IP:       ${CYAN}${IP_IRAN}${NC}"
+    echo -e "  FRP server port:      ${CYAN}${BIND_PORT}${NC}"
+    echo -e "  Authentication token:${CYAN} ${TOKEN}${NC}"
+    echo -e "  Foreign GRE IP:       ${CYAN}${PEER_GRE}${NC}"
+    echo -e "  Iran GRE IP:          ${CYAN}${LOCAL_GRE}${NC}"
+    echo -e "  Reverse ports:        ${CYAN}${PORTS_CLEANED:-none}${NC}"
+    echo -e "  FRP transport:        ${CYAN}${FRP_TRANSPORT}${NC}"
+    echo -e "  On the foreign server choose Setup > Foreign > GRE + FRP client.\n"
 
     if [[ "$STATUS_GRE" == "OK" && "$STATUS_FRP" == "OK" ]]; then
         echo -e "Overall Installation Status: ${GREEN}SUCCESS${NC}\n"
@@ -4653,10 +4473,13 @@ setup_backhaul_iran_server_noninteractive() {
         echo -e "Backhaul Port:        ${CYAN}${BIND_PORT}${NC}"
         echo -e "Transport Protocol:   ${CYAN}${TRANSPORT}${NC}"
         echo -e "Secret Token:         ${CYAN}${TOKEN}${NC}"
-        local BUNDLE_STR
-        BUNDLE_STR=$(bundle_make_backhaul "$IP_IRAN" "$BIND_PORT" "$TRANSPORT" "$TOKEN" "$PORTS")
-        echo -e "Setup Bundle:         ${CYAN}${BUNDLE_STR}${NC}"
-        echo -e "BUNDLE:${BUNDLE_STR}"
+        echo -e "\n${CYAN}Foreign client settings (enter these manually on the foreign server):${NC}"
+        echo -e "  Iran public IP:       ${CYAN}${IP_IRAN}${NC}"
+        echo -e "  Backhaul server port: ${CYAN}${BIND_PORT}${NC}"
+        echo -e "  Transport:            ${CYAN}${TRANSPORT}${NC}"
+        echo -e "  Authentication token: ${CYAN}${TOKEN}${NC}"
+        if [[ -n "${BH_UDP_PORT:-}" ]]; then echo -e "  UDP companion port:   ${CYAN}${BH_UDP_PORT}${NC}"; fi
+        echo -e "  On the foreign server choose Setup > Foreign > Backhaul client.\n"
         log_msg "tunnel" "INFO" "IRAN Backhaul server setup completed successfully"
         return 0
     else
@@ -4828,10 +4651,15 @@ setup_gre_backhaul_iran_server_noninteractive() {
         echo -e "Backhaul Port:        ${CYAN}${BIND_PORT}${NC}"
         echo -e "Transport Protocol:   ${CYAN}${TRANSPORT}${NC}"
         echo -e "Secret Token:         ${CYAN}${TOKEN}${NC}"
-        local BUNDLE_STR
-        BUNDLE_STR=$(bundle_make_gre_backhaul "$IP_IRAN" "$BIND_PORT" "$LOCAL_GRE" "$PEER_GRE" "$TRANSPORT" "$TOKEN" "$PORTS")
-        echo -e "Setup Bundle:         ${CYAN}${BUNDLE_STR}${NC}"
-        echo -e "BUNDLE:${BUNDLE_STR}"
+        echo -e "\n${CYAN}Foreign client settings (enter these manually on the foreign server):${NC}"
+        echo -e "  Iran public IP:       ${CYAN}${IP_IRAN}${NC}"
+        echo -e "  Backhaul server port: ${CYAN}${BIND_PORT}${NC}"
+        echo -e "  Transport:            ${CYAN}${TRANSPORT}${NC}"
+        echo -e "  Authentication token: ${CYAN}${TOKEN}${NC}"
+        echo -e "  Foreign GRE IP:       ${CYAN}${PEER_GRE}${NC}"
+        echo -e "  Iran GRE IP:          ${CYAN}${LOCAL_GRE}${NC}"
+        if [[ -n "${BH_UDP_PORT:-}" ]]; then echo -e "  UDP companion port:   ${CYAN}${BH_UDP_PORT}${NC}"; fi
+        echo -e "  On the foreign server choose Setup > Foreign > GRE + Backhaul client.\n"
         log_msg "tunnel" "INFO" "IRAN GRE+Backhaul setup completed successfully"
         return 0
     else
@@ -5014,20 +4842,23 @@ peer_token() {
     local ID=$1 rec
     rec=$(peer_get "$ID")
     [[ -n "$rec" ]] || { echo -e "${RED}[!] No peer with id $ID.${NC}"; return 1; }
-    echo "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])'
-    # second line: full foreign-setup bundle (token + addresses + ports).
-    # First-line token output stays unchanged for scripts.
-    local B_TOK LIP RIP FP LGRE PGRE PTS
+    local B_TOK LIP RIP FP LGRE PGRE PTS FTR
     B_TOK=$(echo "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
     LIP=$(echo "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("local_pub",""))')
     RIP=$(echo "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("remote_pub",""))')
     FP=$(echo "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("frp_port",""))')
     LGRE=$(echo "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("local_gre",""))')
     PGRE=$(echo "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("peer_gre",""))')
-    PTS=$(echo "$rec" | python3 -c 'import json,sys; print(" ".join(str(x) for x in json.load(sys.stdin).get("ports",[])))')
-    if is_valid_ip "$LIP" && is_valid_port "$FP" && is_valid_ip "$LGRE" && is_valid_ip "$PGRE"; then
-        echo "BUNDLE:$(bundle_make "$LIP" "$FP" "$LGRE" "$PGRE" "$B_TOK" "$PTS")"
-    fi
+    PTS=$(echo "$rec" | python3 -c 'import json,sys; print(",".join(str(x) for x in json.load(sys.stdin).get("ports",[])))')
+    FTR=$(echo "$rec" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("frp_transport","tcp"))')
+    echo -e "\n${CYAN}Foreign client values for peer ${ID}:${NC}"
+    echo -e "  Iran public IP: ${CYAN}${LIP}${NC}"
+    echo -e "  FRP server port: ${CYAN}${FP}${NC}"
+    echo -e "  Token: ${CYAN}${B_TOK}${NC}"
+    echo -e "  Foreign GRE IP: ${CYAN}${PGRE}${NC} | Iran GRE IP: ${CYAN}${LGRE}${NC}"
+    echo -e "  Ports: ${CYAN}${PTS}${NC}"
+    echo -e "  FRP transport: ${CYAN}${FTR}${NC}"
+    echo -e "  Run on foreign server: ${GREEN}hashem setup-foreign --remote-pub ${LIP} --frp-port ${FP} --token '<TOKEN>' --local-gre ${PGRE} --peer-gre ${LGRE} --ports '${PTS}' --frp-transport ${FTR}${NC}"
 }
 
 # write one frps instance: $1=suffix("" for legacy, "-N" for peers) $2=bind_port $3=token
@@ -5133,11 +4964,10 @@ EOF
 }
 
 # add a peer tunnel on the Iran side.
-# Flags: --name --local-pub --remote-pub --frp-port --token --local-gre --peer-gre --ports "443, 2083" [--bundle hsh1_...] [--force]
-# --bundle pastes a foreign-setup string: empty flags are filled from it,
+# Flags: --name --local-pub --remote-pub --frp-port --token --local-gre --peer-gre --ports "443, 2083" [--force]
 # explicit flags always win.
 cli_add_peer() {
-    local NAME="" LOCAL_PUB="" REMOTE_PUB="" FRP_PORT="" TOKEN="" LOCAL_GRE="" PEER_GRE="" PORTS="" FORCE=0 BUNDLE=""
+    local NAME="" LOCAL_PUB="" REMOTE_PUB="" FRP_PORT="" TOKEN="" LOCAL_GRE="" PEER_GRE="" PORTS="" FORCE=0
     local PEER_FRP_TRANSPORT="" POOLED=0 LB_BIND_ADDR=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -5150,24 +4980,12 @@ cli_add_peer() {
             --local-gre) LOCAL_GRE="$2"; shift 2 ;;
             --peer-gre) PEER_GRE="$2"; shift 2 ;;
             --ports) PORTS="$2"; shift 2 ;;
-            --bundle) BUNDLE="$2"; shift 2 ;;
             --force) FORCE=1; shift ;;
-            -h|--help) echo 'Usage: hashem.sh add-peer --local-pub IP --remote-pub IP [--frp-port N] --token T --local-gre IP --peer-gre IP --ports "443, 2083" [--name LABEL] [--frp-transport tcp|kcp|quic|websocket|wss] [--bundle hsh1_...] [--force]'; return 0 ;;
+            -h|--help) echo 'Usage: hashem.sh add-peer --local-pub IP --remote-pub IP [--frp-port N] --token T --local-gre IP --peer-gre IP --ports "443, 2083" [--name LABEL] [--frp-transport tcp|kcp|quic|websocket|wss] [--force]'; return 0 ;;
             *) echo -e "${RED}[!] Unknown flag: $1${NC}"; return 1 ;;
         esac
     done
     case "${FRP_DIAL:-auto}" in auto|gre|public) ;; *) echo -e "${YELLOW}[!] Unknown --dial '${FRP_DIAL}', using auto.${NC}"; FRP_DIAL=auto ;; esac
-    if [[ -n "$BUNDLE" ]]; then
-        bundle_parse "$BUNDLE" || { echo -e "${RED}[!] Bad --bundle (want hsh1_<IRAN_PUB>_<PORT>_<IRAN_GRE>_<FOREIGN_GRE>_<TOKEN>[_<PORTS>]).${NC}"; return 1; }
-        # add-peer runs on Iran: bundle Iran pub/GRE are OURS, foreign GRE is THEIRS
-        [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$B_IRAN_PUB
-        [[ -z "$FRP_PORT" ]] && FRP_PORT=$B_FRP_PORT
-        [[ -z "$LOCAL_GRE" ]] && LOCAL_GRE=$B_IRAN_GRE
-        [[ -z "$PEER_GRE" ]] && PEER_GRE=$B_FOREIGN_GRE
-        [[ -z "$TOKEN" ]] && TOKEN=$B_TOKEN
-        [[ -z "$PORTS" ]] && PORTS=$B_PORTS
-        [[ -z "$PEER_FRP_TRANSPORT" ]] && PEER_FRP_TRANSPORT="${B_TRANSPORT:-tcp}"
-    fi
     PEER_FRP_TRANSPORT="${PEER_FRP_TRANSPORT:-tcp}"
     case "$PEER_FRP_TRANSPORT" in
         tcp|kcp|quic|websocket|wss) ;;
@@ -5274,8 +5092,13 @@ os.replace(tmp, f)
 PYEOF
     echo -e "${GREEN}[OK] Peer '${NAME}' (id ${ID}) added: GRE ${LOCAL_PUB} <-> ${REMOTE_PUB} (${LOCAL_GRE} peer ${PEER_GRE} on ${GRE_IF}), ${FRPS_SVC} :${FRP_PORT}${NC}"
     echo -e "${YELLOW}Token for '${NAME}': ${TOKEN} (enter it on the FOREIGN side with ports: ${CLEANED})${NC}"
-    echo -e "BUNDLE:$(bundle_make "$LOCAL_PUB" "$FRP_PORT" "$LOCAL_GRE" "$PEER_GRE" "$TOKEN" "$CLEANED")"
-    echo -e "${CYAN}Foreign side: frpc server ${LOCAL_GRE}:${FRP_PORT}${NC}"
+    echo -e "\n${CYAN}Foreign client settings:${NC}"
+    echo -e "  Iran public IP: ${CYAN}${LOCAL_PUB}${NC}"
+    echo -e "  FRP server port: ${CYAN}${FRP_PORT}${NC}"
+    echo -e "  Token: ${CYAN}${TOKEN}${NC}"
+    echo -e "  Foreign GRE IP: ${CYAN}${PEER_GRE}${NC} | Iran GRE IP: ${CYAN}${LOCAL_GRE}${NC}"
+    echo -e "  Ports: ${CYAN}${CLEANED// /,}${NC}"
+    echo -e "  Run on foreign server: ${GREEN}hashem setup-foreign --remote-pub ${LOCAL_PUB} --frp-port ${FRP_PORT} --token '<TOKEN>' --local-gre ${PEER_GRE} --peer-gre ${LOCAL_GRE} --ports '${CLEANED// /,}' --frp-transport ${PEER_FRP_TRANSPORT}${NC}"
 }
 
 # remove one peer ($1=id). Legacy peer 1 also drops the old single tunnel.
@@ -5357,7 +5180,7 @@ except Exception:
 
 cli_add_backhaul_peer() {
     pro_ok backhaul Backhaul || return 1
-    local NAME="" LOCAL_PUB="" REMOTE_PUB="" PORT="" TOKEN="" LOCAL_GRE="" PEER_GRE="" PORTS="" TRANSPORT="" NO_GRE=0 FORCE=0 BUNDLE=""
+    local NAME="" LOCAL_PUB="" REMOTE_PUB="" PORT="" TOKEN="" LOCAL_GRE="" PEER_GRE="" PORTS="" TRANSPORT="" NO_GRE=0 FORCE=0 BH_ACCEPT_UDP=0 BH_UDP_PORT=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --name) NAME="$2"; shift 2 ;;
@@ -5370,7 +5193,6 @@ cli_add_backhaul_peer() {
             --transport) TRANSPORT="$2"; shift 2 ;;
             --ports) PORTS="$2"; shift 2 ;;
             --no-gre) NO_GRE=1; shift ;;
-            --bundle) BUNDLE="$2"; shift 2 ;;
             --udp) BH_ACCEPT_UDP=1; shift ;;
             --udp-port) BH_ACCEPT_UDP=1; BH_UDP_PORT="$2"; shift 2 ;;
             --force) FORCE=1; shift ;;
@@ -5378,20 +5200,6 @@ cli_add_backhaul_peer() {
             *) echo -e "${RED}[!] Unknown flag: $1${NC}"; return 1 ;;
         esac
     done
-    if [[ -n "$BUNDLE" ]]; then
-        bundle_parse "$BUNDLE" || { echo -e "${RED}[!] Bad bundle: $BUNDLE${NC}"; return 1; }
-        [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$B_IRAN_PUB
-        [[ -z "$PORT" ]] && PORT=$B_FRP_PORT
-        [[ -z "$TRANSPORT" ]] && TRANSPORT=$B_TRANSPORT
-        [[ -z "$TOKEN" ]] && TOKEN=$B_TOKEN
-        [[ -z "$PORTS" ]] && PORTS=$B_PORTS
-        if [[ "$B_ENGINE" == "backhaul" ]]; then
-            NO_GRE=1
-        else
-            [[ -z "$LOCAL_GRE" ]] && LOCAL_GRE=$B_IRAN_GRE
-            [[ -z "$PEER_GRE" ]] && PEER_GRE=$B_FOREIGN_GRE
-        fi
-    fi
     TRANSPORT=${TRANSPORT:-tcpmux}
     backhaul_setup_guard "$TRANSPORT" "$PORTS" || return 1
     PORTS=$BH_PORTS_NORM
@@ -5511,10 +5319,21 @@ os.replace(tmp, f)
 PYEOF
 
     echo -e "${GREEN}[OK] Backhaul Peer '${NAME}' (id ${ID}) added [Engine: ${ENGINE}, Transport: ${TRANSPORT}]!${NC}"
+    echo -e "\n${CYAN}Foreign client settings:${NC}"
+    echo -e "  Iran public IP: ${CYAN}${LOCAL_PUB}${NC}"
+    echo -e "  Backhaul port: ${CYAN}${PORT}${NC}"
+    echo -e "  Transport: ${CYAN}${TRANSPORT}${NC}"
+    echo -e "  Token: ${CYAN}${TOKEN}${NC}"
+    local UDP_ARGS=""
+    if [[ -n "${BH_UDP_PORT:-}" ]]; then
+        echo -e "  UDP companion port: ${CYAN}${BH_UDP_PORT}${NC}"
+        UDP_ARGS="--udp --udp-port ${BH_UDP_PORT}"
+    fi
     if [[ "$NO_GRE" -eq 1 ]]; then
-        echo -e "BUNDLE:$(bundle_make_backhaul "$LOCAL_PUB" "$PORT" "$TRANSPORT" "$TOKEN" "$PORTS")"
+        echo -e "  Run on foreign server: ${GREEN}hashem setup-backhaul-foreign --remote-pub ${LOCAL_PUB} --port ${PORT} --token '<TOKEN>' --transport ${TRANSPORT} ${UDP_ARGS}${NC}"
     else
-        echo -e "BUNDLE:$(bundle_make_gre_backhaul "$LOCAL_PUB" "$PORT" "$LOCAL_GRE" "$PEER_GRE" "$TRANSPORT" "$TOKEN" "$PORTS")"
+        echo -e "  Foreign GRE IP: ${CYAN}${PEER_GRE}${NC} | Iran GRE IP: ${CYAN}${LOCAL_GRE}${NC}"
+        echo -e "  Run on foreign server: ${GREEN}hashem setup-gre-backhaul-foreign --remote-pub ${LOCAL_PUB} --port ${PORT} --token '<TOKEN>' --local-gre ${PEER_GRE} --peer-gre ${LOCAL_GRE} --transport ${TRANSPORT} ${UDP_ARGS}${NC}"
     fi
 }
 
@@ -5651,7 +5470,7 @@ PYEOF
         # FRP proxies live in frpc.toml on the foreign server; frps only
         # accepts them, and [[proxies]] in frps-N.toml breaks it. So the Iran
         # side just records the ports (peers.json, step 4) and opens the firewall.
-        echo -e "${YELLOW}[i] Ports saved for ${CUR_SVC}. Apply them on the foreign server too (re-run its setup with the updated bundle).${NC}"
+        echo -e "${YELLOW}[i] Ports saved for ${CUR_SVC}. Apply them on the foreign server too (re-run foreign-side setup with the updated port list).${NC}"
         for p in $CLEANED; do
             hashem_ufw_allow "${p}/tcp" "${p}/udp"
         done
@@ -5758,10 +5577,15 @@ setup_iran_server() {
 
     AUTO_TOKEN=$(gen_token32)
     prompt_token TOKEN "Enter Secret Auth Token" "$AUTO_TOKEN"
+    local FRP_TRANSPORT="tcp"
+    echo "FRP transport: tcp / kcp / quic / websocket / wss"
+    read -r -p "Transport [tcp]: " FRP_TRANSPORT
+    FRP_TRANSPORT=${FRP_TRANSPORT:-tcp}
+    case "$FRP_TRANSPORT" in tcp|kcp|quic|websocket|wss) ;; *) echo -e "${RED}[!] Unsupported FRP transport.${NC}"; return 1 ;; esac
 
-    # single source of truth: GRE + frps all happen inside
+    # GRE + FRPS are configured on Iran; the matching client wizard is available on Foreign.
     local GP; GP=$(gre_default_pair)
-    setup_iran_server_noninteractive "$IP_IRAN" "$IP_FOREIGN" "$BIND_PORT" "$TOKEN" "${GP% *}" "${GP#* }"
+    setup_iran_server_noninteractive "$IP_IRAN" "$IP_FOREIGN" "$BIND_PORT" "$TOKEN" "${GP% *}" "${GP#* }" "" "$FRP_TRANSPORT"
 }
 
 # interactive wrapper for cli_add_peer: prompts for one more foreign server.
@@ -5772,7 +5596,7 @@ menu_add_peer() {
     [[ -n "$USED" ]] && echo -e "${CYAN}Already claimed reverse ports: ${USED}${NC}"
     local MYIP
     MYIP=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
-    local NAME IP_FOREIGN PORT CPORT TOKEN LGRE PGRE PPORTS
+    local NAME IP_FOREIGN PORT CPORT TOKEN LGRE PGRE PPORTS FRP_TRANSPORT
     read -p "Peer name (e.g. germany-1) [Enter for auto]: " NAME
     prompt_ip LOCAL_IRAN "Enter IRAN Server Public IP" "$MYIP"
     prompt_ip IP_FOREIGN "Enter FOREIGN Server Public IP" ""
@@ -5788,11 +5612,14 @@ menu_add_peer() {
     prompt_ip LGRE "Local GRE IP (unique per peer)" "$SU_LG"
     prompt_ip PGRE "Peer GRE IP" "$SU_PG"
     prompt_ports PPORTS "Ports to Reverse-Tunnel"
+    read -r -p "FRP transport (tcp/kcp/quic/websocket/wss) [tcp]: " FRP_TRANSPORT
+    FRP_TRANSPORT=${FRP_TRANSPORT:-tcp}
+    case "$FRP_TRANSPORT" in tcp|kcp|quic|websocket|wss) ;; *) echo -e "${RED}[!] Unsupported FRP transport.${NC}"; return 1 ;; esac
     cli_add_peer --name "$NAME" --local-pub "$LOCAL_IRAN" --remote-pub "$IP_FOREIGN" \
-        --frp-port "$CPORT" --token "$TOKEN" --local-gre "$LGRE" --peer-gre "$PGRE" --ports "$PPORTS"
+        --frp-port "$CPORT" --token "$TOKEN" --local-gre "$LGRE" --peer-gre "$PGRE" --ports "$PPORTS" --frp-transport "$FRP_TRANSPORT"
     echo -e "\n${GREEN}=== On the FOREIGN server, run this script option 2 with: ===${NC}"
     echo -e "IRAN Public IP: ${CYAN}${LOCAL_IRAN}${NC} | Port: ${CYAN}${CPORT}${NC} | Token: ${CYAN}${TOKEN}${NC}"
-    echo -e "GRE: local ${CYAN}${PGRE}${NC} peer ${CYAN}${LGRE}${NC} | Ports: ${CYAN}${PPORTS}${NC}"
+    echo -e "GRE: local ${CYAN}${PGRE}${NC} peer ${CYAN}${LGRE}${NC} | Ports: ${CYAN}${PPORTS}${NC} | FRP transport: ${CYAN}${FRP_TRANSPORT}${NC}"
 }
 
 menu_remove_peer() {
@@ -5853,62 +5680,24 @@ menu_edit_peer() {
 setup_foreign_server() {
     foreign_first_allowed || return 1
     echo -e "\n${YELLOW}====================================================${NC}"
-    echo -e "${YELLOW}   STEP 2: CONFIGURING FOREIGN SERVER (GRE + FRPC)  ${NC}"
+    echo -e "${YELLOW}   FOREIGN CLIENT: GRE + FRP${NC}"
     echo -e "${YELLOW}====================================================${NC}"
+    local MY_PUBLIC_IP IP_FOREIGN IP_IRAN SERVER_PORT TOKEN INPUT_PORTS LOCAL_GRE_SET PEER_GRE_SET FRP_TRANSPORT
     MY_PUBLIC_IP=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
     [[ -z "$MY_PUBLIC_IP" ]] && MY_PUBLIC_IP=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
-
-    echo -e "Do you have a Setup Bundle from the Iran server? (${CYAN}hsh1_...${NC})"
-    read -p "Enter Setup Bundle [Press Enter to configure manually]: " BUNDLE_IN
-    local SERVER_PORT TOKEN INPUT_PORTS BUNDLE_USED=0 LOCAL_GRE_SET="$FOREIGN_GRE_IP" PEER_GRE_SET="$IRAN_GRE_IP"
-    local IP_FOREIGN="" IP_IRAN=""
-    
-    if [[ -n "$BUNDLE_IN" ]]; then
-        if bundle_parse "$BUNDLE_IN"; then
-            echo ""
-            cli_bundle_inspect "$BUNDLE_IN"
-            read -p "Apply this bundle configuration? [Y/n]: " CONFIRM_APPLY
-            if [[ "$CONFIRM_APPLY" =~ ^[Nn]$ ]]; then
-                echo -e "${YELLOW}[*] Bundle application cancelled by user. Returning to menu.${NC}"
-                return 0
-            fi
-            BUNDLE_USED=1
-            prompt_ip IP_FOREIGN "Enter FOREIGN Server Public IP" "$MY_PUBLIC_IP"
-            if [[ "$B_ENGINE" == "backhaul" ]]; then
-                setup_backhaul_foreign_server_noninteractive "$IP_FOREIGN" "$B_IRAN_PUB" "$B_FRP_PORT" "$B_TOKEN" "$B_TRANSPORT"
-                return $?
-            elif [[ "$B_ENGINE" == "gre-backhaul" ]]; then
-                setup_gre_backhaul_foreign_server_noninteractive "$IP_FOREIGN" "$B_IRAN_PUB" "$B_FRP_PORT" "$B_TOKEN" "$B_FOREIGN_GRE" "$B_IRAN_GRE" "$B_TRANSPORT"
-                return $?
-            fi
-            IP_IRAN=$B_IRAN_PUB
-            SERVER_PORT=$B_FRP_PORT
-            TOKEN=$B_TOKEN
-            LOCAL_GRE_SET=$B_FOREIGN_GRE
-            PEER_GRE_SET=$B_IRAN_GRE
-            INPUT_PORTS=$(echo "$B_PORTS" | tr ' ' ',')
-            carrier_set_fou_ports "$B_FOU_P1" "$B_FOU_P2" 2>/dev/null || true
-            carrier_init_kernel 2>/dev/null || true
-            if [[ -z "$INPUT_PORTS" ]]; then
-                prompt_ports INPUT_PORTS "Enter Ports to Reverse-Tunnel"
-            fi
-        else
-            echo -e "${RED}[!] Invalid bundle format. Falling back to manual input.${NC}"
-        fi
-    fi
-
-    if [[ "$BUNDLE_USED" -ne 1 ]]; then
-        prompt_ip IP_FOREIGN "Enter FOREIGN Server Public IP" "$MY_PUBLIC_IP"
-        prompt_ip IP_IRAN "Enter IRAN Server Public IP" ""
-        prompt_port SERVER_PORT "Enter FRP Server Port (from Iran server)" "$(gen_random_port)"
-        prompt_required TOKEN "Enter Secret Auth Token"
-        prompt_ports INPUT_PORTS "Enter Ports to Reverse-Tunnel"
-    fi
-
-    PORTS_CLEANED=$(echo "$INPUT_PORTS" | tr ',' ' ')
-
-    # single source of truth: GRE + ping + frpc all happen inside
-    _setup_foreign_full "$IP_FOREIGN" "$IP_IRAN" "$SERVER_PORT" "$TOKEN" "$LOCAL_GRE_SET" "$PEER_GRE_SET" "$PORTS_CLEANED"
+    prompt_ip IP_FOREIGN "Enter FOREIGN Server Public IP" "$MY_PUBLIC_IP"
+    prompt_ip IP_IRAN "Enter IRAN Server Public IP" ""
+    prompt_port SERVER_PORT "Enter FRP Server Port (from Iran server)" "$(gen_random_port)"
+    prompt_token TOKEN "Enter Secret Auth Token (from Iran server)" ""
+    prompt_ip LOCAL_GRE_SET "Foreign GRE IP (must match the Iran setup)" "$FOREIGN_GRE_IP"
+    prompt_ip PEER_GRE_SET "Iran GRE IP (must match the Iran setup)" "$IRAN_GRE_IP"
+    prompt_ports INPUT_PORTS "Enter Ports to Reverse-Tunnel"
+    read -r -p "FRP transport (tcp/kcp/quic/websocket/wss) [tcp]: " FRP_TRANSPORT
+    FRP_TRANSPORT=${FRP_TRANSPORT:-tcp}
+    case "$FRP_TRANSPORT" in tcp|kcp|quic|websocket|wss) ;; *) echo -e "${YELLOW}[!] Unknown transport; using tcp.${NC}"; FRP_TRANSPORT=tcp ;; esac
+    cli_setup_foreign --local-pub "$IP_FOREIGN" --remote-pub "$IP_IRAN" --frp-port "$SERVER_PORT" \
+        --token "$TOKEN" --local-gre "$LOCAL_GRE_SET" --peer-gre "$PEER_GRE_SET" \
+        --ports "$INPUT_PORTS" --frp-transport "$FRP_TRANSPORT"
 }
 
 check_status() {
@@ -7423,7 +7212,7 @@ release_verify() {
 }
 
 # Release ZIPs are self-contained. Extract only a named ELF executable with
-# Python's standard library (no community bundle and no external unzip package).
+# Python's standard library (no packaged installer dependency and no external unzip package).
 # $1=URL $2=destination $3=pipe-separated candidate names $4=force(0/1)
 install_release_zip_binary() {
     local url="$1" dest="$2" candidates="$3" force="${4:-0}"
@@ -9288,52 +9077,46 @@ backhaul_status() {
     return 0
 }
 
-backhaul_show_bundle() {
-    local conf="${BACKHAUL_CONFIG_DIR}/config.toml" pub port tr tok ports inner peer
-    [[ -f "$conf" ]] || { echo -e "${YELLOW}[!] No Backhaul server on this server (bundles come from the Iran side).${NC}"; return 1; }
-    local BH_ACCEPT_UDP=0
-    backhaul_udp_on backhaul-server && BH_ACCEPT_UDP=1
-    local BH_UDP_PORT; BH_UDP_PORT=$(backhaul_udp_port backhaul-server)
-    port=$(awk -F'"' '/^bind_addr/{print $2; exit}' "$conf"); port=${port##*:}
-    tr=$(awk -F'"' '/^transport/{print $2; exit}' "$conf")
-    tok=$(awk -F'"' '/^token/{print $2; exit}' "$conf")
-    ports=$(awk '/^ports/{p=1} p{print} p&&/\]/{exit}' "$conf" | grep -o '"[^"]*"' | tr -d '"' | paste -sd, -)
+backhaul_show_client_settings() {
+    local conf="${BACKHAUL_CONFIG_DIR}/config.toml" pub port tr tok udpport inner peer
+    [[ -f "$conf" ]] || { echo -e "${YELLOW}[!] No Backhaul server config found on this server.${NC}"; return 1; }
+    port=$(backhaul_conf_port "$conf")
+    tr=$(backhaul_conf_transport "$conf")
+    tok=$(awk -F'"' '/^token[[:space:]]*=/{print $2; exit}' "$conf")
     pub=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
+    udpport=$(backhaul_udp_port backhaul-server)
     inner=$(ip -4 addr show dev "$TUNNEL_NAME" 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1 | head -n1)
-    echo -e "\n${GREEN}=== Bundle for the foreign server ===${NC}"
-    if [[ -n "$inner" ]]; then
-        peer=$(watchdog_get_peer_gre)
-        echo -e "${CYAN}$(bundle_make_gre_backhaul "$pub" "$port" "$inner" "$peer" "$tr" "$tok" "$ports")${NC}"
-    else
-        echo -e "${CYAN}$(bundle_make_backhaul "$pub" "$port" "$tr" "$tok" "$ports")${NC}"
-    fi
-    echo "On the foreign server: hashem setup-foreign --bundle <this bundle>"
+    echo -e "\n${GREEN}=== Backhaul foreign-client settings ===${NC}"
+    echo -e "  Iran public IP:       ${CYAN}${pub}${NC}"
+    echo -e "  Backhaul port:        ${CYAN}${port}${NC}"
+    echo -e "  Transport:            ${CYAN}${tr}${NC}"
+    echo -e "  Token:                ${CYAN}${tok}${NC}"
+    [[ -n "$inner" ]] && { peer=$(watchdog_get_peer_gre); echo -e "  Iran GRE IP:          ${CYAN}${inner}${NC}"; echo -e "  Foreign GRE IP:       ${CYAN}${peer}${NC}"; }
+    [[ -n "$udpport" ]] && echo -e "  UDP companion port:   ${CYAN}${udpport}${NC}"
+    echo -e "\nEnter these values on the foreign server in Setup > Foreign > Backhaul client."
 }
 
 menu_backhaul() {
-    local c b
+    local c
     while true; do
         local -a extra=()
-        [[ -n "$(backhaul_legacy_units)" ]] && extra=("7|Move old Backhaul tunnels in|Tunnels made by the old Modified Backhaul script.")
+        [[ -n "$(backhaul_legacy_units)" ]] && extra=("8|Move old Backhaul tunnels in|Tunnels made by the old Modified Backhaul script.")
         ui_menu c "Backhaul" "$(backhaul_status 2>&1)" \
-            "1|Set up the Iran server [PRO]|Asks whether to run it over GRE." \
-            "2|Set up the foreign server [PRO]|From the bh1_ / gh1_ bundle." \
-            "3|Bundle for the foreign server|Print it again." \
-            "4|Logs|Last 60 lines of the Backhaul services." \
-            "5|Restart Backhaul|Server and client services on this machine." \
-            "6|Route to Iran|Foreign side: GRE, public IP or auto." \
+            "1|Set up Iran server [PRO]|Backhaul server, with optional GRE underneath." \
+            "2|Set up foreign client without GRE [PRO]|Manually enter Iran IP, port, token and transport." \
+            "3|Set up GRE + Backhaul foreign client [PRO]|Enter both GRE addresses and the Iran-side connection values." \
+            "4|Foreign client settings|Show values from this Iran-side Backhaul config." \
+            "5|Logs|Last 60 lines of the Backhaul services." \
+            "6|Restart Backhaul|Server and client services on this machine." \
+            "7|Route to Iran|Foreign side: GRE, public IP or auto." \
             "${extra[@]}"
         case "$c" in
             1) ui_run "Backhaul: Iran server" setup_backhaul_iran_interactive ;;
-            2)
-                ui_page "Backhaul: foreign server"
-                ui_ask b "Paste the bundle from the Iran server"
-                [[ -n "$b" ]] && cli_setup_foreign --bundle "$b"
-                ui_pause
-                ;;
-            3) ui_run "Backhaul bundle" backhaul_show_bundle ;;
-            4) ui_page "Backhaul logs"; journalctl -u 'backhaul-*' -n 60 --no-pager -o cat 2>/dev/null | sed -E 's/(invalid security token received: ).*/\1[hidden]/'; ui_pause ;;
-            5)
+            2) ui_run "Backhaul: foreign client" setup_backhaul_foreign_interactive ;;
+            3) ui_run "Backhaul: GRE + foreign client" setup_gre_backhaul_foreign_interactive ;;
+            4) ui_run "Backhaul client settings" backhaul_show_client_settings ;;
+            5) ui_page "Backhaul logs"; journalctl -u 'backhaul-*' -n 60 --no-pager -o cat 2>/dev/null | sed -E 's/(invalid security token received: ).*/\1[hidden]/'; ui_pause ;;
+            6)
                 ui_page "Restart Backhaul"
                 local u
                 for u in /etc/systemd/system/backhaul-server.service /etc/systemd/system/backhaul-server-[0-9]*.service /etc/systemd/system/backhaul-client.service; do
@@ -9341,12 +9124,13 @@ menu_backhaul() {
                 done
                 ui_pause
                 ;;
-            6) menu_dial_route ;;
-            7) [[ ${#extra[@]} -gt 0 ]] && ui_run "Move old Backhaul tunnels" cli_backhaul_migrate ;;
+            7) menu_dial_route ;;
+            8) [[ ${#extra[@]} -gt 0 ]] && ui_run "Move old Backhaul tunnels" cli_backhaul_migrate ;;
             0) return 0 ;;
         esac
     done
 }
+
 # One Backhaul setup for the Iran server. GRE underneath is a question, not a
 # separate engine: with GRE the foreign side dials the GRE address and falls
 # back to the public IP when GRE is blocked (and returns once it works again);
@@ -9387,6 +9171,60 @@ setup_backhaul_iran_interactive() {
 }
 
 setup_gre_backhaul_iran_interactive() { setup_backhaul_iran_interactive yes; }
+
+# Foreign-side Backhaul client wizard; all parameters are entered locally.
+setup_backhaul_foreign_interactive() {
+    foreign_first_allowed || return 1
+    pro_ok backhaul Backhaul || return 1
+    local LOCAL_PUB REMOTE_PUB PORT TOKEN TRANSPORT UDP_PORT
+    LOCAL_PUB=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
+    [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
+    echo -e "\n${YELLOW}=== BACKHAUL CLIENT (FOREIGN SERVER, NO GRE) ===${NC}"
+    prompt_ip LOCAL_PUB "Foreign server public IP" "$LOCAL_PUB"
+    prompt_ip REMOTE_PUB "Iran server public IP" ""
+    prompt_port PORT "Backhaul server port (from Iran server)" "$(gen_random_port)"
+    prompt_required TOKEN "Authentication token (from Iran server)"
+    prompt_backhaul_transport TRANSPORT
+    prompt_backhaul_udp "$TRANSPORT"
+    local args=(--local-pub "$LOCAL_PUB" --remote-pub "$REMOTE_PUB" --port "$PORT" --token "$TOKEN" --transport "$TRANSPORT")
+    if [[ "${BH_ACCEPT_UDP:-0}" == 1 ]]; then
+        args+=(--udp)
+        if [[ "$TRANSPORT" != tcp && "$TRANSPORT" != udp ]]; then
+            prompt_required UDP_PORT "UDP companion port shown by the Iran server"
+            is_valid_port "$UDP_PORT" || { echo -e "${RED}[!] Invalid UDP companion port.${NC}"; return 1; }
+            args+=(--udp-port "$UDP_PORT")
+        fi
+    fi
+    cli_setup_backhaul_foreign "${args[@]}"
+}
+
+# Foreign-side GRE + Backhaul wizard.
+setup_gre_backhaul_foreign_interactive() {
+    foreign_first_allowed || return 1
+    pro_ok backhaul Backhaul || return 1
+    local LOCAL_PUB REMOTE_PUB PORT TOKEN LOCAL_GRE PEER_GRE TRANSPORT UDP_PORT
+    LOCAL_PUB=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
+    [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
+    echo -e "\n${YELLOW}=== GRE + BACKHAUL CLIENT (FOREIGN SERVER) ===${NC}"
+    prompt_ip LOCAL_PUB "Foreign server public IP" "$LOCAL_PUB"
+    prompt_ip REMOTE_PUB "Iran server public IP" ""
+    prompt_port PORT "Backhaul server port (from Iran server)" "$(gen_random_port)"
+    prompt_required TOKEN "Authentication token (from Iran server)"
+    prompt_ip LOCAL_GRE "Foreign GRE IP (must match the Iran setup)" "$FOREIGN_GRE_IP"
+    prompt_ip PEER_GRE "Iran GRE IP (must match the Iran setup)" "$IRAN_GRE_IP"
+    prompt_backhaul_transport TRANSPORT
+    prompt_backhaul_udp "$TRANSPORT"
+    local args=(--local-pub "$LOCAL_PUB" --remote-pub "$REMOTE_PUB" --port "$PORT" --token "$TOKEN" --local-gre "$LOCAL_GRE" --peer-gre "$PEER_GRE" --transport "$TRANSPORT")
+    if [[ "${BH_ACCEPT_UDP:-0}" == 1 ]]; then
+        args+=(--udp)
+        if [[ "$TRANSPORT" != tcp && "$TRANSPORT" != udp ]]; then
+            prompt_required UDP_PORT "UDP companion port shown by the Iran server"
+            is_valid_port "$UDP_PORT" || { echo -e "${RED}[!] Invalid UDP companion port.${NC}"; return 1; }
+            args+=(--udp-port "$UDP_PORT")
+        fi
+    fi
+    cli_setup_gre_backhaul_foreign "${args[@]}"
+}
 
 # ============================================================================
 # Terminal app (hashem with no arguments). Arrow keys or the item number move
@@ -9652,55 +9490,51 @@ page_status() {
 
 # ----------------------------------------------------------------- Setup ----
 menu_setup() {
-    local c b
+    local c
     while true; do
-        ui_menu c "Setup" "No software bundle is required. Configure the second server manually or exchange a setup code." \
+        ui_menu c "Setup" "Choose which side this server will run. Each side has its own step-by-step wizard; enter the same values shown after the Iran-side setup." \
             "-|Iran server" \
-            "1|GRE + FRP (recommended)|The Iran server listens; the other side can be configured manually or with its setup code." \
-            "2|Backhaul [PRO]|Backhaul, with or without GRE underneath." \
+            "1|GRE + FRP server|Install GRE and FRP server on Iran." \
+            "2|Backhaul server [PRO]|Install Backhaul on Iran, with or without GRE." \
             "3|Bagher [PRO]|Stealth hybrid tunnel over SSH." \
             "-|Foreign server" \
-            "4|Step by step (recommended)|Enter the server addresses, ports and token manually; no setup bundle required." \
-            "5|From a bundle|Paste an hsh1_ / bh1_ / gh1_ setup code if you have one." \
+            "4|GRE + FRP client|Install GRE and FRP client using Iran-side IP, port, token and GRE addresses." \
+            "5|Backhaul client [PRO]|Install Backhaul client without GRE." \
+            "6|GRE + Backhaul client [PRO]|Install GRE and Backhaul client." \
+            "7|Bagher client [PRO]|Configure the foreign side of the reverse SSH + FRP tunnel." \
             "-|Tools" \
-            "6|Backhaul tools|Status, logs, bundle, moving old Backhaul tunnels in."
+            "8|Backhaul tools|Status, logs, client values and migration."
         case "$c" in
-            1) ui_run "Setup: Iran server (GRE + FRP)" setup_iran_server ;;
-            2) ui_run "Setup: Iran server (Backhaul)" setup_backhaul_iran_interactive ;;
+            1) ui_run "Setup: Iran GRE + FRP server" setup_iran_server ;;
+            2) ui_run "Setup: Iran Backhaul server" setup_backhaul_iran_interactive ;;
             3) menu_bagher ;;
-            4) ui_run "Setup: foreign server (manual)" setup_foreign_server ;;
-            5)
-                ui_page "Setup: foreign server from a bundle"
-                ui_ask b "Paste the bundle (hsh1_... / bh1_... / gh1_...)"
-                [[ -n "$b" ]] && cli_setup_foreign --bundle "$b"
-                ui_pause
-                ;;
-            6) menu_backhaul ;;
+            4) ui_run "Setup: foreign GRE + FRP client" setup_foreign_server ;;
+            5) ui_run "Setup: foreign Backhaul client" setup_backhaul_foreign_interactive ;;
+            6) ui_run "Setup: foreign GRE + Backhaul client" setup_gre_backhaul_foreign_interactive ;;
+            7) ui_run "Setup: foreign Bagher client" setup_bagher_foreign_interactive ;;
+            8) menu_backhaul ;;
             0) return 0 ;;
         esac
     done
 }
 
 # ---------------------------------------------------------------- Tunnel ----
-show_iran_bundle() {
+show_iran_client_settings() {
     peer_list_pretty
-    local IP_IRAN BIND_PORT TOKEN
-    IP_IRAN=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
-    BIND_PORT=$(awk -F'=' '/bindPort/{gsub(/[ "]/,"",$2); print $2}' "${CONFIG_DIR}/frps.toml" 2>/dev/null)
-    TOKEN=$(awk -F'=' '/auth\.token/{gsub(/[ "]/,"",$2); print $2}' "${CONFIG_DIR}/frps.toml" 2>/dev/null)
-    if [[ -n "$IP_IRAN" && -n "$BIND_PORT" && -n "$TOKEN" ]]; then
-        echo -e "\n${GREEN}Bundle for a foreign server:${NC}"
-        local GP; GP=$(gre_default_pair) # the tunnel's own pair
-        echo -e "${CYAN}$(bundle_make "$IP_IRAN" "$BIND_PORT" "${GP% *}" "${GP#* }" "$TOKEN")${NC}"
-    elif [[ -f /etc/backhaul/config.toml || -f /etc/backhaul/server.toml ]]; then
-        backhaul_show_bundle
-    else
-        if [[ "$(peers_other_than 0)" -gt 0 ]]; then
-            echo -e "${YELLOW}Each tunnel has its own bundle: hashem peer-token --id N${NC}"
-        else
-            echo -e "${YELLOW}No Iran-side tunnel here, so there is no bundle to show.${NC}"
-        fi
+    local pub port token gre_local gre_peer tr
+    pub=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
+    if [[ -f "${CONFIG_DIR}/frps.toml" ]]; then
+        port=$(awk -F'=' '/^[[:space:]]*bindPort/{gsub(/[ " ]/,"",$2); print $2; exit}' "${CONFIG_DIR}/frps.toml")
+        token=$(awk -F'"' '/auth\.token/{print $2; exit}' "${CONFIG_DIR}/frps.toml")
+        gre_local=$(ip -4 addr show dev "$TUNNEL_NAME" 2>/dev/null | awk '/inet /{sub(/\/.*/,"",$2); print $2; exit}')
+        gre_peer=$(watchdog_get_peer_gre 2>/dev/null)
+        echo -e "\n${CYAN}Main FRP foreign-client settings:${NC}"
+        echo -e "  Iran public IP: ${CYAN}${pub}${NC} | FRP port: ${CYAN}${port}${NC}"
+        echo -e "  Iran GRE IP: ${CYAN}${gre_local}${NC} | Foreign GRE IP: ${CYAN}${gre_peer}${NC}"
+        echo -e "  Token: ${CYAN}${token}${NC}"
     fi
+    [[ -f "${BACKHAUL_CONFIG_DIR}/config.toml" ]] && backhaul_show_client_settings
+    echo -e "\nFor another foreign server, use 'Add a peer', then enter the displayed values in the foreign-side wizard."
 }
 
 menu_tunnel() {
@@ -9709,7 +9543,7 @@ menu_tunnel() {
         ui_menu c "Tunnel" "" \
             "-|Overview" \
             "1|Status and GRE ping|Services, GRE link, ping to the other side." \
-            "2|Peers and bundle|Foreign servers on this Iran server, and the bundle for a new one." \
+            "2|Peers and client settings|Foreign servers and manual connection values for clients." \
             "-|Peers (Iran server)" \
             "3|Add a peer|Another foreign server on this Iran server." \
             "4|Edit a peer|Ports, IP, carrier or name." \
@@ -9721,7 +9555,7 @@ menu_tunnel() {
             "9|Tear down all tunnels|Removes every tunnel on this server; the Hashem command remains installed."
         case "$c" in
             1) ui_run "Tunnel status" check_status ;;
-            2) ui_run "Peers and bundle" show_iran_bundle ;;
+            2) ui_run "Peers and client settings" show_iran_client_settings ;;
             3) ui_run "Add a peer" menu_add_peer ;;
             4) ui_run "Edit a peer" menu_edit_peer ;;
             5) ui_run "Remove a peer" menu_remove_peer ;;
@@ -9732,6 +9566,30 @@ menu_tunnel() {
             0) return 0 ;;
         esac
     done
+}
+
+# Foreign-side Bagher client wizard. The Iran server must first run Bagher enable
+# and provide its raw public key (hashem bagher gen-key) and reverse FRP port.
+setup_bagher_foreign_interactive() {
+    pro_ok bagher "Bagher" || return 1
+    local PUBKEY FRP_PORT PORTS POOL_COUNT UDP
+    echo -e "\n${YELLOW}=== BAGHER CLIENT (FOREIGN SERVER) ===${NC}"
+    echo -e "On the Iran server run: ${CYAN}hashem bagher gen-key${NC}"
+    echo -e "Paste only the raw ssh-ed25519 public key, not the authorized_keys prefix."
+    prompt_required PUBKEY "Iran server SSH public key"
+    prompt_port FRP_PORT "Reverse FRP port shown by Iran" "55400"
+    prompt_ports PORTS "Local service ports to publish on the Iran server"
+    read -r -p "Pool size [Default: 25]: " POOL_COUNT
+    POOL_COUNT=${POOL_COUNT:-25}
+    while ! [[ "$POOL_COUNT" =~ ^[0-9]+$ ]] || (( POOL_COUNT < 1 || POOL_COUNT > 1000 )); do
+        echo -e "${RED}[!] Enter a pool size between 1 and 1000.${NC}"
+        read -r -p "Pool size [Default: 25]: " POOL_COUNT
+        POOL_COUNT=${POOL_COUNT:-25}
+    done
+    read -r -p "Also publish UDP for these ports? [y/N]: " UDP
+    local args=(foreign --public-key "$PUBKEY" --frp-port "$FRP_PORT" --ports "$PORTS" --pool-count "$POOL_COUNT")
+    [[ "$UDP" =~ ^[Yy] ]] && args+=(--udp)
+    cli_bagher "${args[@]}"
 }
 
 # ---------------------------------------------------------------- Bagher ----
@@ -9746,7 +9604,8 @@ menu_bagher() {
             "5|Restart|Restart the Bagher service." \
             "6|Logs|Last lines of the Bagher service log." \
             "7|Key for the foreign server|Create the key and print the authorized_keys line." \
-            "8|Clear conflicting DNAT rules|Remove old port redirects that block Bagher."
+            "8|Clear conflicting DNAT rules|Remove old port redirects that block Bagher." \
+            "9|Set up foreign client|Run this on the foreign server to accept the Iran SSH key and install FRP client."
         case "$c" in
             1)
                 ui_page "Bagher: turn on"
@@ -9775,6 +9634,7 @@ menu_bagher() {
             6) ui_run "Bagher: logs" cli_bagher logs ;;
             7) ui_run "Bagher: key" cli_bagher gen-key ;;
             8) ui_run "Bagher: clear DNAT rules" cli_bagher clear-dnat ;;
+            9) ui_run "Bagher: foreign client setup" setup_bagher_foreign_interactive ;;
             0) return 0 ;;
         esac
     done
@@ -9938,18 +9798,30 @@ menu_cluster() {
 
 # On a foreign server the cluster means serving several Iran hubs.
 menu_cluster_spoke() {
-    local c a
+    local c a name engine ip port token transport ports local_gre peer_gre dial
     while true; do
         ui_menu c "Cluster" "This foreign server can serve several Iran hubs: when one Iran server dies, users of the others keep working." \
             "1|Hubs served|The Iran hubs this server is linked with." \
-            "2|Join another Iran hub|On that hub add this server as a peer, then paste the bundle here." \
+            "2|Join another Iran hub|Enter that hub's connection parameters manually." \
             "3|Leave a hub|Stop serving one of the extra hubs."
         case "$c" in
             1) ui_run "Hubs served" cli_hubs ;;
             2)
                 ui_page "Join another Iran hub"
-                ui_ask a "Bundle (hsh1_, bh1_ or gh1_)"
-                [[ -n "$a" ]] && cli_join_hub --bundle "$a"
+                ui_ask name "Hub name (optional)"
+                ui_ask engine "Engine (frp or backhaul)" "frp"
+                ui_ask ip "Iran public IP"
+                ui_ask port "Iran tunnel server port"
+                ui_ask token "Authentication token"
+                ui_ask transport "Transport (FRP: tcp/kcp/quic/websocket/wss; Backhaul: tcpmux/tcp/wssmux/wsmux/wss/ws/udp)" "tcp"
+                if [[ "$engine" == frp ]]; then ui_ask ports "Ports to forward (comma-separated)"; else ports=""; fi
+                ui_ask local_gre "Foreign GRE IP (leave empty for no GRE)"
+                if [[ -n "$local_gre" ]]; then ui_ask peer_gre "Iran GRE IP"; fi
+                ui_ask dial "Dial route (auto/gre/public)" "auto"
+                local args=(--name "$name" --engine "$engine" --remote-pub "$ip" --port "$port" --token "$token" --transport "$transport" --dial "$dial")
+                [[ -n "$ports" ]] && args+=(--ports "$ports")
+                [[ -n "$local_gre" ]] && args+=(--local-gre "$local_gre" --peer-gre "$peer_gre")
+                cli_join_hub "${args[@]}"
                 ui_pause
                 ;;
             3)
@@ -9964,6 +9836,7 @@ menu_cluster_spoke() {
         esac
     done
 }
+
 
 # ---------------------------------------------------------- Diagnostics -----
 show_ports_routes() {
@@ -10201,7 +10074,7 @@ menu_loop() {
         ui_menu c "Main menu" "" \
             "1|Status|Tunnel services, core version and license." \
             "2|Setup|Set this server up: Iran or foreign, GRE + FRP, Backhaul or Bagher." \
-            "3|Tunnel|Peers, bundle, carrier, route, restart, tear down." \
+            "3|Tunnel|Peers, client settings, carrier, route, restart, tear down." \
             "4|Bagher [PRO]|Stealth hybrid tunnel over SSH." \
             "5|Cluster [PRO]|Pools of foreign servers, linked Iran hubs, failover." \
             "6|Performance [PRO]|FRP and Backhaul options, pools, network tuning." \
@@ -10246,51 +10119,45 @@ main_menu() {
 usage_cli() {
     cat <<EOF
 Usage:
-  hashem                                    # terminal-only app: arrow keys, Enter, Esc (installs on first run)
-  hashem setup-iran    --local-pub IP --remote-pub IP [--frp-port N] [--local-gre IP] [--peer-gre IP] [--token T] [--force]
-  hashem setup-foreign --local-pub IP --remote-pub IP [--frp-port N] --token T --ports "443, 2083" [--local-gre IP] [--peer-gre IP] [--force]
-                       # ... or: hashem setup-foreign --bundle hsh1_... / bh1_... / gh1_...
-  hashem setup-backhaul-iran    --remote-pub IP --port P [--transport tcpmux] [--token K] [--ports "..."]
-  hashem setup-backhaul-foreign --bundle bh1_... | --remote-pub IP --port P --token K [--transport tcpmux]
-  hashem setup-gre-backhaul-iran    --remote-pub IP --port P [--transport tcpmux] [--local-gre IP] [--peer-gre IP] [--ports "..."]
-  hashem setup-gre-backhaul-foreign --bundle gh1_... | --remote-pub IP --port P --token K [--transport tcpmux]
-  hashem add-backhaul-peer      --remote-pub IP --port P --transport T --token K --ports "..." [--no-gre]
-  hashem status | remove-tunnel [--force]
-  hashem uninstall [--force]                   # full wipe: tunnels, CLI cores, and 'hashem' itself
-  hashem add-peer --local-pub IP --remote-pub IP [--frp-port N] --token T --local-gre IP --peer-gre IP --ports "443, 2083" [--name LABEL] [--bundle hsh1_...]
+  hashem                                    # terminal-only app: arrows, Enter, Esc
+  hashem setup-iran --local-pub IP --remote-pub IP [--frp-port N] [--local-gre IP] [--peer-gre IP] [--token T] [--ports "443, 2083"] [--frp-transport tcp|kcp|quic|websocket|wss] [--force]
+  hashem setup-foreign --local-pub IP --remote-pub IP --frp-port N --token T --ports "443, 2083" [--local-gre IP] [--peer-gre IP] [--frp-transport tcp|kcp|quic|websocket|wss] [--force]
+  hashem setup-backhaul-iran --remote-pub IP --port P [--transport T] [--token K] [--ports "..."] [--udp]
+  hashem setup-backhaul-foreign --local-pub IP --remote-pub IP --port P --token K [--transport T] [--udp [--udp-port P]]
+  hashem setup-gre-backhaul-iran --remote-pub IP --port P [--transport T] [--local-gre IP] [--peer-gre IP] [--ports "..."] [--udp]
+  hashem setup-gre-backhaul-foreign --local-pub IP --remote-pub IP --port P --token K [--local-gre IP] [--peer-gre IP] [--transport T] [--udp [--udp-port P]]
+  hashem add-backhaul-peer --remote-pub IP --port P --transport T --token K --ports "..." [--no-gre]
+  hashem add-peer --local-pub IP --remote-pub IP [--frp-port N] --token T --local-gre IP --peer-gre IP --ports "443, 2083" [--name LABEL]
   hashem remove-peer --id N [--force] | edit-peer --id N [--name L] [--remote-pub IP] [--carrier C] [--ports "..."] | edit-peer-ports --id N --ports "443, 2083" | peer-list | peer-token --id N
+  hashem join-hub --engine frp|backhaul --remote-pub IP --port P --token K [--transport T] [--ports "..."] [--local-gre IP --peer-gre IP] [--name LABEL]
+  hashem leave-hub --id N | hubs
+  hashem status | remove-tunnel [--force] | uninstall [--force]
   hashem logs | restart
   hashem license [status | activate KEY | machine-id | deactivate]
   hashem cluster [status | pool add PORT [--mode M] | pool rm|mode ... | member add|rm|drain|resume PORT LINK | join-code | add-hub CODE | events | rules]
   hashem node-join <hn1.code | -> [--name N] | node [status | leave | move]   # standalone node core
-  hashem join-hub --bundle hsh1_...|bh1_...|gh1_... | leave-hub --id N | hubs   # foreign side: serve several Iran hubs
   hashem optimize | restore | tune-status
-  hashem carrier [status|mode auto|direct|fou:P|wss:P|set direct|fou:P|wss:P|next] # multi-carrier failover
-  hashem ssh-fwd [status|enable|disable|gen-key|clear-dnat] # SSH port forward carrier
-  hashem dial [status|auto|gre|public]         # foreign side: reach the Iran hub over GRE, its public IP, or auto (GRE if it works)
+  hashem carrier [status|mode auto|direct|fou:P|wss:P|set direct|fou:P|wss:P|next]
+  hashem bagher foreign --public-key "ssh-ed25519 ..." [--frp-port 55400] [--ports "443,8443"] [--pool-count 25] [--udp]   # run on the foreign side
+  hashem ssh-fwd [status|enable|disable|gen-key|clear-dnat]
+  hashem dial [status|auto|gre|public]
   hashem perf status|apply|reset|enc on|off|comp on|off|tcpmux on|off|autopool on|off
   hashem perf proxy-protocol off|v1|v2 | bandwidth MB | health-check on|off | backhaul-pool N
-  hashem watchdog on|off|status|test|tick      # tunnel watchdog monitoring & alerts
-  hashem autopilot [status|on|off]             # Pro: move a tunnel that stays down to a carrier that gets through
+  hashem watchdog on|off|status|test|tick
+  hashem autopilot [status|on|off]
   hashem backup now [--keep N] | restore <f> | schedule ... | status | key
-  hashem tgsend "msg"                          # send Telegram alert manually
-  hashem doctor [server|stop-server|fix]       # latency, jitter, MTU & speed diagnostics
-  hashem stress-test [host] [port] [conns]     # high-concurrency connection stress test (verify zero drops)
-  hashem update | update-all                   # update the GRE/node core and tunnel-engine binaries
-  hashem update-channel [stable|dev]           # show / set the compatible core update channel
-  hashem download-cores                        # download Hashem GRE/node, FRP and Backhaul binaries
-  hashem cores-upgrade                         # move an FRP from an older release to the pinned version (restarts FRP services)
-  hashem backhaul                              # Backhaul menu: setup, status, logs, bundle
-  hashem backhaul-migrate                      # move tunnels from the old Modified Backhaul script into Hashem
-  hashem free-ram                              # cap journald + drop cache + 1GB swap
-
-Setup bundles:
-  FRP:              hsh1_<IRAN_PUB>_<FRP_PORT>_<IRAN_GRE>_<FOREIGN_GRE>_<TOKEN>[_<PORTS>]
-  Backhaul No-GRE:  bh1_<IRAN_PUB>_<BH_PORT>_<TRANSPORT>_<TOKEN>[_<PORTS>]
-  GRE + Backhaul:   gh1_<IRAN_PUB>_<BH_PORT>_<IRAN_GRE>_<FOREIGN_GRE>_<TRANSPORT>_<TOKEN>[_<PORTS>]
-  Printed as BUNDLE:... by setup / add-peer; paste it into --bundle (CLI) or the foreign-side terminal menu.
+  hashem tgsend "msg"
+  hashem doctor [server|stop-server|fix]
+  hashem stress-test [host] [port] [conns]
+  hashem update | update-all
+  hashem update-channel [stable|dev]
+  hashem download-cores | cores-upgrade
+  hashem backhaul                              # Backhaul setup, client setup, status and logs
+  hashem backhaul-migrate
+  hashem free-ram
 EOF
 }
+
 
 
 cli_setup_iran() {
@@ -10339,8 +10206,7 @@ foreign_first_allowed() {
 }
 
 cli_setup_foreign() {
-    local LOCAL_PUB="" REMOTE_PUB="" FRP_PORT="" LOCAL_GRE="" PEER_GRE="" TOKEN="" PORTS="" FORCE=0 BUNDLE=""
-    local FOREIGN_GRE_DEF="$FOREIGN_GRE_IP" IRAN_GRE_DEF="$IRAN_GRE_IP"
+    local LOCAL_PUB="" REMOTE_PUB="" FRP_PORT="" LOCAL_GRE="" PEER_GRE="" TOKEN="" PORTS="" FORCE=0
     local RELAY_IP="" PROXY_PROTOCOL="off"
     local FRP_TRANSPORT="tcp" FRP_ENCRYPTION="off" FRP_COMPRESSION="off"
     while [[ $# -gt 0 ]]; do
@@ -10352,7 +10218,6 @@ cli_setup_foreign() {
             --peer-gre) PEER_GRE="$2"; shift 2 ;;
             --token) TOKEN="$2"; shift 2 ;;
             --ports) PORTS="$2"; shift 2 ;;
-            --bundle) BUNDLE="$2"; shift 2 ;;
             --relay-ip) RELAY_IP="$2"; shift 2 ;;
             --proxy-protocol) PROXY_PROTOCOL="$2"; shift 2 ;;
             --frp-transport) FRP_TRANSPORT="$2"; shift 2 ;;
@@ -10362,73 +10227,26 @@ cli_setup_foreign() {
             --frp-compression) FRP_COMPRESSION="$2"; shift 2 ;;
             --dial) FRP_DIAL="$2"; shift 2 ;;
             --force) FORCE=1; shift ;;
-            -h|--help) usage_cli; return 0 ;;
-            *) echo -e "${RED}[!] Unknown flag: $1${NC}"; usage_cli; return 1 ;;
+            -h|--help) echo 'Usage: hashem setup-foreign --local-pub IP --remote-pub IP --frp-port P --token T --ports "443, 2083" [--local-gre IP] [--peer-gre IP] [--frp-transport tcp|kcp|quic|websocket|wss] [--force]'; return 0 ;;
+            *) echo -e "${RED}[!] Unknown flag: $1${NC}"; return 1 ;;
         esac
     done
     foreign_first_allowed || return 1
-    if [[ -n "$BUNDLE" ]]; then
-        bundle_parse "$BUNDLE" || { echo -e "${RED}[!] Bad --bundle (want hsh1_<IRAN_PUB>_<PORT>_<IRAN_GRE>_<FOREIGN_GRE>_<TOKEN>[_<PORTS>]).${NC}"; return 1; }
-        # Backhaul bundles go to their own setup. "$@" is empty here (the
-        # flag loop shifted everything), so pass the bundle and the flags
-        # those setups understand explicitly.
-        if [[ "$B_ENGINE" == "backhaul" || "$B_ENGINE" == "gre-backhaul" ]]; then
-            local BH_ARGS=(--bundle "$BUNDLE")
-            [[ -n "$LOCAL_PUB" ]] && BH_ARGS+=(--local-pub "$LOCAL_PUB")
-            [[ "$FORCE" -eq 1 ]] && BH_ARGS+=(--force)
-            if [[ "$B_ENGINE" == "backhaul" ]]; then
-                cli_setup_backhaul_foreign "${BH_ARGS[@]}"
-            else
-                [[ -n "$LOCAL_GRE" ]] && BH_ARGS+=(--local-gre "$LOCAL_GRE")
-                [[ -n "$PEER_GRE" ]] && BH_ARGS+=(--peer-gre "$PEER_GRE")
-                cli_setup_gre_backhaul_foreign "${BH_ARGS[@]}"
-            fi
-            return $?
-        fi
-        TOKEN=$B_TOKEN
-        REMOTE_PUB=$B_IRAN_PUB
-        # Bundle FRP server port is the absolute source of truth
-        FRP_PORT=$B_FRP_PORT
-        LOCAL_GRE=$B_FOREIGN_GRE
-        PEER_GRE=$B_IRAN_GRE
-        # B_PORTS may be empty if bundle had no ports segment (e.g. hsh1_...token__fouXXX)
-        # Only override PORTS from bundle if not already provided via --ports and bundle has ports
-        [[ -z "$PORTS" && -n "$B_PORTS" ]] && PORTS=$B_PORTS
-        carrier_set_fou_ports "$B_FOU_P1" "$B_FOU_P2" 2>/dev/null || true
-        carrier_init_kernel 2>/dev/null || true
-        if [[ -n "$B_TRANSPORT" && "$FRP_TRANSPORT" == "tcp" ]]; then
-            FRP_TRANSPORT="$B_TRANSPORT"
-        fi
-        echo -e "${CYAN}[*] Bundle applied: Source of Truth enforced (Iran ${REMOTE_PUB}, FRP port ${FRP_PORT}, transport ${FRP_TRANSPORT}).${NC}"
-    fi
-    # --bundle replaces --token as the required secret
-    [[ -z "$TOKEN" && -n "$BUNDLE" ]] && TOKEN=$B_TOKEN
     LOCAL_PUB=${LOCAL_PUB:-$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')}
-    [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
+    [[ -n "$LOCAL_PUB" ]] || LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
     FRP_PORT=${FRP_PORT:-$(gen_random_port)}
-    LOCAL_GRE=${LOCAL_GRE:-$FOREIGN_GRE_DEF}
-    PEER_GRE=${PEER_GRE:-$IRAN_GRE_DEF}
+    LOCAL_GRE=${LOCAL_GRE:-$FOREIGN_GRE_IP}
+    PEER_GRE=${PEER_GRE:-$IRAN_GRE_IP}
     validate_setup_common "$LOCAL_PUB" "$REMOTE_PUB" "$FRP_PORT" "$LOCAL_GRE" || return 1
     is_valid_ip "$PEER_GRE" || { echo -e "${RED}[!] Invalid peer GRE IP: '$PEER_GRE'${NC}"; return 1; }
-    [[ -n "$TOKEN" ]] || { echo -e "${RED}[!] --token is required (copy it from the Iran side).${NC}"; return 1; }
+    [[ -n "$TOKEN" ]] || { echo -e "${RED}[!] --token is required (enter the token printed by the Iran server).${NC}"; return 1; }
     local CLEANED
     CLEANED=$(expand_ports "$PORTS")
-    if [[ -z "$CLEANED" ]]; then
-        # Bundle had empty ports segment — non-interactive path cannot prompt;
-        # the panel must always pass --ports explicitly when bundle has none.
-        echo -e "${RED}[!] --ports needs at least one valid port (e.g. \"443, 2083\"). The bundle did not include ports — pass --ports explicitly.${NC}"
-        return 1
-    fi
-
-    # No local check of FRP_PORT here (M21): on the foreign side frpc only
-    # dials Iran:FRP_PORT and never binds it, and letting the admin "pick
-    # another port" made it disagree with the Iran server's frps.
-
-    case "$FRP_TRANSPORT" in
-        tcp|kcp|quic|websocket|wss) ;;
-        *) echo -e "${YELLOW}[!] Unknown FRP transport '${FRP_TRANSPORT}', defaulting to tcp.${NC}"; FRP_TRANSPORT="tcp" ;;
-    esac
-
+    [[ -n "$CLEANED" ]] || { echo -e "${RED}[!] --ports is required (e.g. --ports \"443, 2083\").${NC}"; return 1; }
+    case "$FRP_TRANSPORT" in tcp|kcp|quic|websocket|wss) ;; *) echo -e "${RED}[!] Unsupported FRP transport '$FRP_TRANSPORT'.${NC}"; return 1 ;; esac
+    [[ "$PROXY_PROTOCOL" == off || "$PROXY_PROTOCOL" == v1 || "$PROXY_PROTOCOL" == v2 ]] || { echo -e "${RED}[!] Invalid --proxy-protocol value.${NC}"; return 1; }
+    [[ "$FRP_ENCRYPTION" == on || "$FRP_ENCRYPTION" == off ]] || { echo -e "${RED}[!] --frp-encryption must be on or off.${NC}"; return 1; }
+    [[ "$FRP_COMPRESSION" == on || "$FRP_COMPRESSION" == off ]] || { echo -e "${RED}[!] --frp-compression must be on or off.${NC}"; return 1; }
     if tunnel_present && [[ "$FORCE" -ne 1 ]]; then
         echo -e "${RED}[!] Tunnel already exists — pass --force to overwrite.${NC}"
         return 1
@@ -10438,7 +10256,7 @@ cli_setup_foreign() {
 }
 
 cli_setup_backhaul_iran() {
-    local LOCAL_PUB="" REMOTE_PUB="" PORT="" TRANSPORT="tcpmux" TOKEN="" PORTS="" FORCE=0
+    local LOCAL_PUB="" REMOTE_PUB="" PORT="" TRANSPORT="tcpmux" TOKEN="" PORTS="" FORCE=0 BH_ACCEPT_UDP=0 BH_UDP_PORT=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --local-pub) LOCAL_PUB="$2"; shift 2 ;;
@@ -10471,7 +10289,7 @@ cli_setup_backhaul_iran() {
 }
 
 cli_setup_backhaul_foreign() {
-    local LOCAL_PUB="" REMOTE_PUB="" PORT="" TRANSPORT="tcpmux" TOKEN="" BUNDLE="" FORCE=0
+    local LOCAL_PUB="" REMOTE_PUB="" PORT="" TRANSPORT="tcpmux" TOKEN="" FORCE=0 BH_ACCEPT_UDP=0 BH_UDP_PORT=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --local-pub) LOCAL_PUB="$2"; shift 2 ;;
@@ -10479,28 +10297,24 @@ cli_setup_backhaul_foreign() {
             --port) PORT="$2"; shift 2 ;;
             --transport) TRANSPORT="$2"; shift 2 ;;
             --token) TOKEN="$2"; shift 2 ;;
-            --bundle) BUNDLE="$2"; shift 2 ;;
             --force) FORCE=1; shift ;;
             --udp) BH_ACCEPT_UDP=1; shift ;;
             --udp-port) BH_ACCEPT_UDP=1; BH_UDP_PORT="$2"; shift 2 ;;
-            -h|--help) echo 'Usage: hashem setup-backhaul-foreign --remote-pub IP --port P --token K [--transport T] [--udp [--udp-port P]] | --bundle bh1_...'; return 0 ;;
+            -h|--help) echo 'Usage: hashem setup-backhaul-foreign --local-pub IP --remote-pub IP --port P --token K [--transport tcpmux|tcp|wssmux|wsmux|wss|ws|udp] [--udp [--udp-port P]] [--force]'; return 0 ;;
             *) echo -e "${RED}[!] Unknown flag: $1${NC}"; return 1 ;;
         esac
     done
     foreign_first_allowed || return 1
-    if [[ -n "$BUNDLE" ]]; then
-        bundle_parse "$BUNDLE" || { echo -e "${RED}[!] Bad bundle: $BUNDLE${NC}"; return 1; }
-        REMOTE_PUB=$B_IRAN_PUB
-        PORT=$B_FRP_PORT
-        TRANSPORT=$B_TRANSPORT
-        TOKEN=$B_TOKEN
-    fi
-    [[ -z "$TOKEN" && -n "$BUNDLE" ]] && TOKEN=$B_TOKEN
     LOCAL_PUB=${LOCAL_PUB:-$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')}
-    [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
-    is_valid_ip_any "$REMOTE_PUB" || { echo -e "${RED}[!] Invalid remote public IP: '$REMOTE_PUB'${NC}"; return 1; }
-    is_valid_port "$PORT" || { echo -e "${RED}[!] Invalid port: '$PORT'${NC}"; return 1; }
-    [[ -n "$TOKEN" ]] || { echo -e "${RED}[!] --token or --bundle is required.${NC}"; return 1; }
+    [[ -n "$LOCAL_PUB" ]] || LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
+    is_valid_ip_any "$LOCAL_PUB" || { echo -e "${RED}[!] Invalid local public IP: '$LOCAL_PUB'${NC}"; return 1; }
+    is_valid_ip_any "$REMOTE_PUB" || { echo -e "${RED}[!] Invalid Iran public IP: '$REMOTE_PUB'${NC}"; return 1; }
+    is_valid_port "$PORT" || { echo -e "${RED}[!] Invalid Backhaul server port: '$PORT'${NC}"; return 1; }
+    [[ -n "$TOKEN" ]] || { echo -e "${RED}[!] --token is required (enter the token printed by the Iran server).${NC}"; return 1; }
+    case "$TRANSPORT" in tcpmux|tcp|wssmux|wsmux|wss|ws|udp) ;; *) echo -e "${RED}[!] Unsupported Backhaul transport '$TRANSPORT'.${NC}"; return 1 ;; esac
+    if [[ "${BH_ACCEPT_UDP:-0}" == 1 && "$TRANSPORT" != tcp && "$TRANSPORT" != udp ]]; then
+        is_valid_port "${BH_UDP_PORT:-}" || { echo -e "${RED}[!] For a UDP companion, enter the exact UDP companion port shown by the Iran server using --udp-port.${NC}"; return 1; }
+    fi
     if [[ "$FORCE" -ne 1 ]] && systemctl is-active --quiet backhaul-client 2>/dev/null; then
         echo -e "${RED}[!] Backhaul client already active — pass --force to overwrite.${NC}"
         return 1
@@ -10509,7 +10323,7 @@ cli_setup_backhaul_foreign() {
 }
 
 cli_setup_gre_backhaul_iran() {
-    local LOCAL_PUB="" REMOTE_PUB="" PORT="" LOCAL_GRE="" PEER_GRE="" GP="" TRANSPORT="tcpmux" TOKEN="" PORTS="" FORCE=0
+    local LOCAL_PUB="" REMOTE_PUB="" PORT="" LOCAL_GRE="" PEER_GRE="" GP="" TRANSPORT="tcpmux" TOKEN="" PORTS="" FORCE=0 BH_ACCEPT_UDP=0 BH_UDP_PORT=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --local-pub) LOCAL_PUB="$2"; shift 2 ;;
@@ -10547,8 +10361,7 @@ cli_setup_gre_backhaul_iran() {
 }
 
 cli_setup_gre_backhaul_foreign() {
-    local LOCAL_PUB="" REMOTE_PUB="" PORT="" LOCAL_GRE="" PEER_GRE="" TRANSPORT="tcpmux" TOKEN="" BUNDLE="" FORCE=0
-    local FOREIGN_GRE_DEF="$FOREIGN_GRE_IP" IRAN_GRE_DEF="$IRAN_GRE_IP"
+    local LOCAL_PUB="" REMOTE_PUB="" PORT="" LOCAL_GRE="$FOREIGN_GRE_IP" PEER_GRE="$IRAN_GRE_IP" TRANSPORT="tcpmux" TOKEN="" FORCE=0 BH_ACCEPT_UDP=0 BH_UDP_PORT=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --local-pub) LOCAL_PUB="$2"; shift 2 ;;
@@ -10558,33 +10371,24 @@ cli_setup_gre_backhaul_foreign() {
             --peer-gre) PEER_GRE="$2"; shift 2 ;;
             --transport) TRANSPORT="$2"; shift 2 ;;
             --token) TOKEN="$2"; shift 2 ;;
-            --bundle) BUNDLE="$2"; shift 2 ;;
             --dial) FRP_DIAL="$2"; shift 2 ;;
             --force) FORCE=1; shift ;;
             --udp) BH_ACCEPT_UDP=1; shift ;;
             --udp-port) BH_ACCEPT_UDP=1; BH_UDP_PORT="$2"; shift 2 ;;
-            -h|--help) echo 'Usage: hashem setup-gre-backhaul-foreign --bundle gh1_... | --remote-pub IP --port P --token K [--udp [--udp-port P]]'; return 0 ;;
+            -h|--help) echo 'Usage: hashem setup-gre-backhaul-foreign --local-pub IP --remote-pub IP --port P --token K [--local-gre IP] [--peer-gre IP] [--transport T] [--udp [--udp-port P]] [--force]'; return 0 ;;
             *) echo -e "${RED}[!] Unknown flag: $1${NC}"; return 1 ;;
         esac
     done
     foreign_first_allowed || return 1
-    if [[ -n "$BUNDLE" ]]; then
-        bundle_parse "$BUNDLE" || { echo -e "${RED}[!] Bad bundle: $BUNDLE${NC}"; return 1; }
-        TOKEN=$B_TOKEN
-        REMOTE_PUB=$B_IRAN_PUB
-        PORT=$B_FRP_PORT
-        LOCAL_GRE=$B_FOREIGN_GRE
-        PEER_GRE=$B_IRAN_GRE
-        TRANSPORT=$B_TRANSPORT
-    fi
-    [[ -z "$TOKEN" && -n "$BUNDLE" ]] && TOKEN=$B_TOKEN
     LOCAL_PUB=${LOCAL_PUB:-$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')}
-    [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
-    LOCAL_GRE=${LOCAL_GRE:-$FOREIGN_GRE_DEF}
-    PEER_GRE=${PEER_GRE:-$IRAN_GRE_DEF}
+    [[ -n "$LOCAL_PUB" ]] || LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
     validate_setup_common "$LOCAL_PUB" "$REMOTE_PUB" "$PORT" "$LOCAL_GRE" || return 1
-    is_valid_ip "$PEER_GRE" || { echo -e "${RED}[!] Invalid peer GRE IP: '$PEER_GRE'${NC}"; return 1; }
-    [[ -n "$TOKEN" ]] || { echo -e "${RED}[!] --token or --bundle is required.${NC}"; return 1; }
+    is_valid_ip "$PEER_GRE" || { echo -e "${RED}[!] Invalid Iran GRE IP: '$PEER_GRE'${NC}"; return 1; }
+    [[ -n "$TOKEN" ]] || { echo -e "${RED}[!] --token is required (enter the token printed by the Iran server).${NC}"; return 1; }
+    case "$TRANSPORT" in tcpmux|tcp|wssmux|wsmux|wss|ws|udp) ;; *) echo -e "${RED}[!] Unsupported Backhaul transport '$TRANSPORT'.${NC}"; return 1 ;; esac
+    if [[ "${BH_ACCEPT_UDP:-0}" == 1 && "$TRANSPORT" != tcp && "$TRANSPORT" != udp ]]; then
+        is_valid_port "${BH_UDP_PORT:-}" || { echo -e "${RED}[!] For a UDP companion, enter the exact UDP companion port shown by the Iran server using --udp-port.${NC}"; return 1; }
+    fi
     if tunnel_present && [[ "$FORCE" -ne 1 ]]; then
         echo -e "${RED}[!] Tunnel already exists — pass --force to overwrite.${NC}"
         return 1
@@ -10619,7 +10423,7 @@ auto_install_and_show() {
     INSTALL_LOG="/tmp/hashem_install.log"
     echo "=== Hashem CLI installer started: $(date) ===" > "$INSTALL_LOG"
     echo -e "${CYAN}=== HASHEM CLI / GRE TUNNEL MANAGER ===${NC}"
-    echo -e "${CYAN}[*] Installing in terminal-only mode. No web panel or local bundle is required.${NC}"
+    echo -e "${CYAN}[*] Installing in terminal-only mode. No web panel or prebuilt setup package is required.${NC}"
     render_install_progress 10 "Checking architecture..."
     detect_arch >> "$INSTALL_LOG" 2>&1 || return 1
     mkdir -p "$CONFIG_DIR" "$PANEL_CONFIG_DIR" >> "$INSTALL_LOG" 2>&1 || return 1
@@ -10666,9 +10470,134 @@ bagher_link_units() {
     return 0
 }
 
+cli_bagher_foreign() {
+    local PUBKEY="" FRP_PORT="55400" PORTS="443,8443,1020,1030,1040" POOL_COUNT="25" UDP=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --public-key|--ssh-key) PUBKEY="$2"; shift 2 ;;
+            --frp-port) FRP_PORT="$2"; shift 2 ;;
+            --ports) PORTS="$2"; shift 2 ;;
+            --pool-count) POOL_COUNT="$2"; shift 2 ;;
+            --udp) UDP=1; shift ;;
+            -h|--help)
+                echo 'Usage: hashem bagher foreign --public-key "ssh-ed25519 AAAA..." [--frp-port 55400] [--ports "443,8443"] [--pool-count 25] [--udp]'
+                echo 'Run on the foreign server. Use the raw public key from the Iran server: hashem bagher gen-key.'
+                return 0 ;;
+            *) echo -e "${RED}[!] Unknown Bagher client option: $1${NC}"; return 1 ;;
+        esac
+    done
+    pro_ok bagher "Bagher" || return 1
+    [[ "$PUBKEY" == ssh-ed25519\ * && "$PUBKEY" != *$'\n'* && "$PUBKEY" != *$'\r'* ]] || {
+        echo -e "${RED}[!] Supply one raw ssh-ed25519 public-key line from the Iran server (not the authorized_keys restriction prefix).${NC}"
+        return 1
+    }
+    local KEY_BLOB="${PUBKEY#* }"
+    KEY_BLOB="${KEY_BLOB%% *}"
+    [[ "$KEY_BLOB" =~ ^[A-Za-z0-9+/]+=*$ ]] || { echo -e "${RED}[!] The public key does not look valid.${NC}"; return 1; }
+    is_valid_port "$FRP_PORT" || { echo -e "${RED}[!] Invalid FRP reverse port.${NC}"; return 1; }
+    PORTS=$(expand_ports "$PORTS")
+    [[ -n "$PORTS" ]] || { echo -e "${RED}[!] At least one valid local service port is required.${NC}"; return 1; }
+    [[ "$POOL_COUNT" =~ ^[0-9]+$ ]] && (( POOL_COUNT >= 1 && POOL_COUNT <= 1000 )) || {
+        echo -e "${RED}[!] Pool count must be between 1 and 1000.${NC}"; return 1;
+    }
+
+    install_frp_binaries client || return 1
+    install -d -m 0700 /root/.ssh
+    touch /root/.ssh/authorized_keys
+    chmod 0600 /root/.ssh/authorized_keys
+
+    local AUTH_LINE="restrict,port-forwarding,permitlisten=\"127.0.0.1:${FRP_PORT}\",permitopen=\"127.0.0.1:${FRP_PORT}\" ${PUBKEY}"
+    if grep -Fq "$KEY_BLOB" /root/.ssh/authorized_keys; then
+        if grep -F "$KEY_BLOB" /root/.ssh/authorized_keys | grep -Fq "permitlisten=\"127.0.0.1:${FRP_PORT}\",permitopen=\"127.0.0.1:${FRP_PORT}\""; then
+            echo -e "${GREEN}[OK] Iran public key already has the expected restricted listener permission.${NC}"
+        else
+            echo -e "${RED}[!] This public key already exists in /root/.ssh/authorized_keys with different options.${NC}"
+            echo "    Review that existing line manually; no duplicate or wider permission was added."
+            return 1
+        fi
+    else
+        printf '%s\n' "$AUTH_LINE" >> /root/.ssh/authorized_keys
+        echo -e "${GREEN}[OK] Restricted Iran SSH key added to /root/.ssh/authorized_keys.${NC}"
+    fi
+
+    local CONF_DIR="/etc/gre-panel/bagher" CONF="/etc/gre-panel/bagher/frpc.toml" TMP_CONF
+    mkdir -p "$CONF_DIR"
+    TMP_CONF=$(mktemp "${CONF}.XXXXXX") || return 1
+    cat > "$TMP_CONF" <<EOF
+serverAddr = "127.0.0.1"
+serverPort = ${FRP_PORT}
+auth.token = "hashem-bagher-sec"
+log.to = "console"
+log.level = "warn"
+transport.tcpMux = false
+transport.tls.enable = false
+transport.poolCount = ${POOL_COUNT}
+EOF
+    local PORT_ITEM
+    for PORT_ITEM in $PORTS; do
+        cat >> "$TMP_CONF" <<EOF
+
+[[proxies]]
+name = "tcp-${PORT_ITEM}"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = ${PORT_ITEM}
+remotePort = ${PORT_ITEM}
+EOF
+        if [[ "$UDP" -eq 1 ]]; then
+            cat >> "$TMP_CONF" <<EOF
+
+[[proxies]]
+name = "udp-${PORT_ITEM}"
+type = "udp"
+localIP = "127.0.0.1"
+localPort = ${PORT_ITEM}
+remotePort = ${PORT_ITEM}
+EOF
+        fi
+    done
+    chmod 0600 "$TMP_CONF"
+    if [[ -f "$CONF" ]]; then cp -p "$CONF" "${CONF}.bak.$(date +%Y%m%d_%H%M%S)"; fi
+    mv -f "$TMP_CONF" "$CONF"
+
+    cat > /etc/systemd/system/hashem-bagher-frpc.service <<'EOF'
+[Unit]
+Description=Hashem Bagher FRP Client (Foreign)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/frpc -c /etc/gre-panel/bagher/frpc.toml
+Restart=always
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload || return 1
+    systemctl enable --now hashem-bagher-frpc.service || return 1
+    sleep 2
+    echo -e "${CYAN}Bagher foreign client settings:${NC}"
+    echo -e "  Reverse SSH listener: 127.0.0.1:${FRP_PORT}"
+    echo -e "  Local forwarded ports: ${PORTS}"
+    echo -e "  UDP proxies: $([[ "$UDP" -eq 1 ]] && echo enabled || echo disabled)"
+    if systemctl is-active --quiet hashem-bagher-frpc.service; then
+        echo -e "${GREEN}[OK] Bagher FRP client is active and enabled.${NC}"
+    else
+        echo -e "${YELLOW}[!] Bagher FRP client has not connected yet. Check: journalctl -u hashem-bagher-frpc -n 50 --no-pager${NC}"
+        echo -e "    It will connect after the Iran server starts its reverse SSH carrier."
+    fi
+}
+
 cli_bagher() {
     local SUB="${1:-status}"
     case "$SUB" in
+        foreign|client)
+            shift
+            cli_bagher_foreign "$@"
+            ;;
         status)
             echo -e "${CYAN}=== Hashem Bagher Engine [PRO] Status ===${NC}"
             local SVC_ACT="inactive"
@@ -10823,7 +10752,7 @@ EOF
                 echo -e "${GREEN}[OK] Bagher Engine [PRO] started and enabled.${NC}"
 
                 echo -e "\n${YELLOW}=== Foreign authorized_keys Entry ===${NC}"
-                echo -e "restrict,port-forwarding,permitlisten=\"127.0.0.1:${FRP_PORT}\" ${PUBKEY}\n"
+                echo -e "restrict,port-forwarding,permitlisten=\"127.0.0.1:${FRP_PORT}\",permitopen=\"127.0.0.1:${FRP_PORT}\" ${PUBKEY}\n"
 
                 echo -e "${CYAN}=== Foreign Client Setup Snippet (Run on Foreign Server) ===${NC}"
                 local PROXY_CFG=""
@@ -10940,122 +10869,8 @@ EOF
             nft delete table inet hashem_dnat >/dev/null 2>&1 || true
             echo -e "${GREEN}[OK] hashem_dnat cleared from nftables.${NC}"
             ;;
-        bundle)
-            mkdir -p /root/.ssh
-            if [[ ! -f /root/.ssh/hashem-fwd ]]; then
-                ssh-keygen -t ed25519 -N "" -f /root/.ssh/hashem-fwd -C "hashem-ssh-carrier" >/dev/null 2>&1
-            fi
-            local PUBKEY=$(cat /root/.ssh/hashem-fwd.pub)
-            local MY_IP
-            MY_IP=$(curl -s -4 https://api.ipify.org || curl -s -4 https://ifconfig.me || hostname -I | awk '{print $1}')
-            local JSON_PAYLOAD
-            JSON_PAYLOAD=$(printf '{"v":1,"role":"foreign","iran_pub":"%s","frp_port":55400,"ports":[443,8443,1020,1030,1040],"token":"hashem-bagher-sec","pool_count":25,"ssh_pub_key":"%s","ssh_port":22,"ts":%d}' "$MY_IP" "$PUBKEY" "$(date +%s)")
-            local B64
-            B64=$(printf "%s" "$JSON_PAYLOAD" | base64 | tr -d '\n\r ')
-            echo -e "${GREEN}BAGHER:${B64}${NC}"
-            ;;
-        apply-bundle)
-            shift
-            local BUNDLE="$1"
-            if [[ -z "$BUNDLE" ]]; then
-                echo -e "${RED}[!] Usage: hashem bagher apply-bundle BAGHER:...${NC}"
-                return 1
-            fi
-            if [[ "$BUNDLE" != BAGHER:* ]]; then
-                echo -e "${RED}[!] Invalid bundle format. Must start with BAGHER:${NC}"
-                return 1
-            fi
-            local B64="${BUNDLE#BAGHER:}"
-            local DECODED
-            DECODED=$(printf "%s" "$B64" | base64 -d 2>/dev/null || true)
-            if [[ -z "$DECODED" ]]; then
-                echo -e "${RED}[!] Failed decoding Base64 bundle payload.${NC}"
-                return 1
-            fi
-            local PUBKEY=$(echo "$DECODED" | grep -o '"ssh_pub_key":"[^"]*"' | cut -d'"' -f4)
-            local FRP_PORT=$(echo "$DECODED" | grep -o '"frp_port":[0-9]*' | cut -d':' -f2)
-            local POOL_COUNT=$(echo "$DECODED" | grep -o '"pool_count":[0-9]*' | cut -d':' -f2)
-            FRP_PORT="${FRP_PORT:-55400}"
-            POOL_COUNT="${POOL_COUNT:-25}"
-            if [[ -z "$PUBKEY" ]]; then
-                echo -e "${RED}[!] Bundle missing ssh_pub_key.${NC}"
-                return 1
-            fi
-            echo -e "${CYAN}[*] Injecting SSH public key to /root/.ssh/authorized_keys...${NC}"
-            mkdir -p /root/.ssh
-            touch /root/.ssh/authorized_keys
-            chmod 600 /root/.ssh/authorized_keys
-            # Accept exactly one "<type> <base64>" key: anything else could
-            # add an unrestricted key or match (and delete) unrelated lines.
-            local KEY_TYPE KEY_B64
-            read -r KEY_TYPE KEY_B64 _ <<< "$PUBKEY"
-            if [[ ! "$KEY_TYPE" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)$ \
-                  || ! "$KEY_B64" =~ ^[A-Za-z0-9+/]+=*$ ]]; then
-                echo -e "${RED}[!] Bundle ssh_pub_key is not a valid public key.${NC}"
-                return 1
-            fi
-            # Remove an earlier entry for the same key (exact field match), then
-            # append the restricted line (same options as the panel writes).
-            local AK_TMP
-            AK_TMP=$(mktemp /root/.ssh/authorized_keys.XXXXXX)
-            awk -v k="$KEY_B64" '{ for (i = 1; i <= NF; i++) if ($i == k) next; print }' /root/.ssh/authorized_keys > "$AK_TMP"
-            echo "restrict,port-forwarding,permitlisten=\"127.0.0.1:${FRP_PORT}\" ${KEY_TYPE} ${KEY_B64}" >> "$AK_TMP"
-            chmod 600 "$AK_TMP"
-            mv -f "$AK_TMP" /root/.ssh/authorized_keys
-
-            echo -e "${CYAN}[*] Writing /etc/gre-panel/bagher/frpc.toml...${NC}"
-            mkdir -p /etc/gre-panel/bagher
-            cat <<EOF > /etc/gre-panel/bagher/frpc.toml
-serverAddr = "127.0.0.1"
-serverPort = ${FRP_PORT}
-auth.token = "hashem-bagher-sec"
-log.level = "warn"
-transport.tcpMux = false
-transport.tls.enable = false
-transport.poolCount = ${POOL_COUNT}
-loginFailExit = false
-
-webServer.addr = "127.0.0.1"
-webServer.port = $((FRP_PORT + 2))
-webServer.user = "admin"
-webServer.password = "bagher-dash-local"
-EOF
-            # the bundle's own ports (TCP, and UDP when it says so)
-            local _bp _bports _budp=0
-            _bports=$(echo "$DECODED" | grep -o '"ports":\[[0-9,]*\]' | grep -o '[0-9]\+')
-            [[ -n "$_bports" ]] || _bports="443 8443 1020 1030 1040"
-            echo "$DECODED" | grep -q '"udp":true' && _budp=1
-            for _bp in $_bports; do
-                printf '\n[[proxies]]\nname = "p%s"\ntype = "tcp"\nlocalIP = "127.0.0.1"\nlocalPort = %s\nremotePort = %s\n' "$_bp" "$_bp" "$_bp"
-                if [[ "$_budp" == 1 ]]; then
-                    printf '\n[[proxies]]\nname = "u%s"\ntype = "udp"\nlocalIP = "127.0.0.1"\nlocalPort = %s\nremotePort = %s\n' "$_bp" "$_bp" "$_bp"
-                fi
-            done >> /etc/gre-panel/bagher/frpc.toml
-            chmod 600 /etc/gre-panel/bagher/frpc.toml 2>/dev/null || true  # holds the auth token
-
-            echo -e "${CYAN}[*] Enabling and starting hashem-bagher-frpc.service...${NC}"
-            cat <<'EOF' > /etc/systemd/system/hashem-bagher-frpc.service
-[Unit]
-Description=Hashem Bagher Engine client (Foreign)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/frpc -c /etc/gre-panel/bagher/frpc.toml
-Restart=always
-RestartSec=3
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-EOF
-            systemctl daemon-reload
-            systemctl enable --now hashem-bagher-frpc.service
-            echo -e "${GREEN}[OK] Bagher Engine client successfully started on Foreign server!${NC}"
-            ;;
         *)
-            echo "Usage: hashem bagher [status|bundle|apply-bundle <bundle>|enable --remote-host IP [--mode bagher|direct] [--pool-count 25] [--frp-port 55400] [--ports \"...\"]|disable|start|stop|restart|logs|gen-key|clear-dnat]"
+            echo "Usage: hashem bagher [status|enable --remote-host IP [--mode bagher|direct] [--pool-count 25] [--frp-port 55400] [--ports \"...\"]|disable|start|stop|restart|logs|gen-key|clear-dnat]"
             return 1
             ;;
     esac
@@ -11366,91 +11181,118 @@ EOF
 }
 
 # join-hub: this foreign server also serves another Iran hub. On that hub, add
-# this server as a peer (Setup, or hashem add-peer) and paste its bundle here.
+# this server as a peer (Setup, or hashem add-peer), then enter that hub's parameters manually.
 cli_join_hub() {
-    local BUNDLE="" NAME="" DIAL="${FRP_DIAL:-auto}" RELAY_IP="127.0.0.1"
+    local REMOTE_PUB="" ENGINE="frp" NAME="" DIAL="${FRP_DIAL:-auto}" RELAY_IP="127.0.0.1"
+    local PORT="" TOKEN="" TRANSPORT="tcp" PORTS="" LOCAL_GRE="" PEER_GRE=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --bundle) BUNDLE="$2"; shift 2 ;;
+            --remote-pub) REMOTE_PUB="$2"; shift 2 ;;
+            --engine) ENGINE="$2"; shift 2 ;;
+            --port) PORT="$2"; shift 2 ;;
+            --token) TOKEN="$2"; shift 2 ;;
+            --transport) TRANSPORT="$2"; shift 2 ;;
+            --ports) PORTS="$2"; shift 2 ;;
+            --local-gre) LOCAL_GRE="$2"; shift 2 ;;
+            --peer-gre) PEER_GRE="$2"; shift 2 ;;
             --name) NAME="$2"; shift 2 ;;
             --dial) DIAL="$2"; shift 2 ;;
             --relay-ip) RELAY_IP="$2"; shift 2 ;;
-            -h|--help) echo 'Usage: hashem join-hub --bundle hsh1_...|bh1_...|gh1_... [--name LABEL] [--dial auto|gre|public] [--relay-ip IP]'; return 0 ;;
+            -h|--help) echo 'Usage: hashem join-hub --engine frp|backhaul --remote-pub IP --port P --token K [--transport T] [--ports "443, 8443"] [--local-gre IP --peer-gre IP] [--name LABEL] [--dial auto|gre|public]'; return 0 ;;
             *) echo -e "${RED}[!] Unknown flag: $1${NC}"; return 1 ;;
         esac
     done
     pro_ok cluster "Serving several Iran hubs" || return 1
-    [[ -n "$BUNDLE" ]] || { echo -e "${RED}[!] --bundle is required: on the other Iran hub add this server as a peer and paste the bundle it prints.${NC}"; return 1; }
-    bundle_parse "$BUNDLE" || { echo -e "${RED}[!] Not a valid bundle (hsh1_, bh1_ or gh1_).${NC}"; return 1; }
-    case "$DIAL" in auto|gre|public) ;; *) DIAL=auto ;; esac
+    is_valid_ip_any "$REMOTE_PUB" || { echo -e "${RED}[!] --remote-pub must be a valid Iran public IP.${NC}"; return 1; }
+    is_valid_port "$PORT" || { echo -e "${RED}[!] --port must be between 1 and 65535.${NC}"; return 1; }
+    [[ -n "$TOKEN" ]] || { echo -e "${RED}[!] --token is required.${NC}"; return 1; }
+    case "$ENGINE" in frp|backhaul) ;; *) echo -e "${RED}[!] --engine must be frp or backhaul.${NC}"; return 1 ;; esac
+    case "$DIAL" in auto|gre|public) ;; *) echo -e "${RED}[!] --dial must be auto, gre or public.${NC}"; return 1 ;; esac
     is_valid_ip "$RELAY_IP" || { echo -e "${RED}[!] Invalid --relay-ip '${RELAY_IP}'.${NC}"; return 1; }
+    if [[ "$ENGINE" == frp ]]; then
+        case "$TRANSPORT" in tcp|kcp|quic|websocket|wss) ;; *) echo -e "${RED}[!] Unsupported FRP transport '$TRANSPORT'.${NC}"; return 1 ;; esac
+        PORTS=$(expand_ports "$PORTS")
+        [[ -n "$PORTS" ]] || { echo -e "${RED}[!] FRP needs --ports (e.g. --ports \"443, 8443\").${NC}"; return 1; }
+    else
+        case "$TRANSPORT" in tcpmux|tcp|wssmux|wsmux|wss|ws|udp) ;; *) echo -e "${RED}[!] Unsupported Backhaul transport '$TRANSPORT'.${NC}"; return 1 ;; esac
+    fi
+    if [[ -n "$LOCAL_GRE" || -n "$PEER_GRE" ]]; then
+        is_valid_ip "$LOCAL_GRE" && is_valid_ip "$PEER_GRE" || { echo -e "${RED}[!] Set both --local-gre and --peer-gre, or leave both empty for no GRE.${NC}"; return 1; }
+    fi
     if ! systemctl is-enabled --quiet frpc 2>/dev/null && ! systemctl is-enabled --quiet backhaul-client 2>/dev/null && [[ "$(hubs_joined)" -eq 0 ]]; then
-        echo -e "${RED}[!] Set this server up with its first Iran hub first (Setup, or hashem setup-foreign --bundle ...). join-hub adds the second and later hubs.${NC}"
+        echo -e "${RED}[!] Configure the first foreign client tunnel before adding another hub.${NC}"
         return 1
     fi
     hubs_init; peer_require_py || return 1
-    if [[ "$(main_hub_ip)" == "$B_IRAN_PUB" ]] || grep -q "\"iran_pub\": *\"${B_IRAN_PUB}\"" "$HUBS_FILE" 2>/dev/null; then
-        echo -e "${RED}[!] This server already serves the Iran hub ${B_IRAN_PUB}.${NC}"
+    if [[ "$(main_hub_ip)" == "$REMOTE_PUB" ]] || grep -Fq "\"iran_pub\": \"${REMOTE_PUB}\"" "$HUBS_FILE" 2>/dev/null; then
+        echo -e "${RED}[!] This server already serves the Iran hub ${REMOTE_PUB}.${NC}"
         return 1
     fi
-    local ID
+    local ID LOCAL_PUB GRE_IF="none" DIAL_ADDR="$REMOTE_PUB" SVC CONF SPORT="$PORT"
     ID=$(hub_next_id)
     [[ "$ID" -ge 2 ]] || { echo -e "${RED}[!] A foreign server can serve at most 9 Iran hubs.${NC}"; return 1; }
     [[ -n "$NAME" ]] || NAME="hub-${ID}"
-    local LOCAL_PUB GRE_IF="none" DIAL_ADDR="$B_IRAN_PUB" SVC CONF SPORT="$B_FRP_PORT"
-    LOCAL_PUB=$(ip route get "$B_IRAN_PUB" 2>/dev/null | awk '/src/ {for (i = 1; i <= NF; i++) if ($i == "src") {print $(i + 1); exit}}')
-    # GRE when the bundle carries one and its inner addresses are free here
-    if [[ "$B_ENGINE" != "backhaul" && -n "${B_FOREIGN_GRE:-}" ]]; then
+    LOCAL_PUB=$(ip route get "$REMOTE_PUB" 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
+    [[ -n "$LOCAL_PUB" ]] || LOCAL_PUB=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
+    is_valid_ip_any "$LOCAL_PUB" || { echo -e "${RED}[!] Could not detect this server's public IP; set its route first.${NC}"; return 1; }
+    if [[ "$ENGINE" == frp ]]; then
+        case "$TRANSPORT" in
+            quic) SPORT=$((PORT + 1)); (( SPORT > 65535 )) && SPORT=$((PORT - 1)) ;;
+            wss) SPORT=$(wss_front_port "$PORT") ;;
+        esac
+    fi
+    if [[ -n "$LOCAL_GRE" ]]; then
         local GRE_WHY
-        GRE_WHY=$(gre_py clash "$B_FOREIGN_GRE" "$B_IRAN_GRE" 2>/dev/null)
-        [[ "$GRE_WHY" == warn:* ]] && { echo -e "${YELLOW}[!] GRE ${GRE_WHY#warn:}.${NC}"; GRE_WHY=""; }
+        GRE_WHY=$(gre_py clash "$LOCAL_GRE" "$PEER_GRE" 2>/dev/null)
+        [[ "$GRE_WHY" == warn:* ]] && { echo -e "${YELLOW}[!] GRE ${GRE_WHY#warn:}; using the public route instead.${NC}"; GRE_WHY=""; }
         if [[ -n "$GRE_WHY" ]]; then
-            echo -e "${YELLOW}[!] GRE of this bundle: ${GRE_WHY}; this hub is dialed on its public IP, without GRE.${NC}"
+            echo -e "${YELLOW}[!] GRE address conflict: ${GRE_WHY}; this hub will use its public IP.${NC}"
         else
             GRE_IF="gre-h${ID}"
             carrier_init_kernel 2>/dev/null || true
-            setup_gre_iface "$GRE_IF" "$LOCAL_PUB" "$B_IRAN_PUB" "$B_FOREIGN_GRE" "$B_IRAN_GRE" || GRE_IF="none"
+            setup_gre_iface "$GRE_IF" "$LOCAL_PUB" "$REMOTE_PUB" "$LOCAL_GRE" "$PEER_GRE" || GRE_IF="none"
         fi
+        [[ "$GRE_IF" != "none" ]] && DIAL_ADDR=$(dial_pick "$DIAL" "$PEER_GRE" "$REMOTE_PUB" "$SPORT")
     fi
-    if [[ "$B_ENGINE" == "frp" ]]; then
+    if [[ "$ENGINE" == frp ]]; then
         install_frp_binaries || return 1
-        case "${B_TRANSPORT:-tcp}" in
-            quic) SPORT=$((B_FRP_PORT + 1)); (( SPORT > 65535 )) && SPORT=$((B_FRP_PORT - 1)) ;;
-            wss) SPORT=$(wss_front_port "$B_FRP_PORT") ;;
-        esac
-        [[ "$GRE_IF" != "none" ]] && DIAL_ADDR=$(dial_pick "$DIAL" "$B_IRAN_GRE" "$B_IRAN_PUB" "$SPORT")
         SVC="frpc-h${ID}"; CONF="${CONFIG_DIR}/frpc-h${ID}.toml"
         mkdir -p "$CONFIG_DIR"
-        hub_write_frpc "$CONF" "$DIAL_ADDR" "$SPORT" "$B_TOKEN" "${B_TRANSPORT:-tcp}" "$B_PORTS" "$RELAY_IP"
+        hub_write_frpc "$CONF" "$DIAL_ADDR" "$SPORT" "$TOKEN" "$TRANSPORT" "$PORTS" "$RELAY_IP"
         hub_write_frpc_unit "$SVC" "$CONF" "$GRE_IF"
     else
         install_backhaul_binaries || return 1
-        [[ "$GRE_IF" != "none" ]] && DIAL_ADDR=$(dial_pick "$DIAL" "$B_IRAN_GRE" "$B_IRAN_PUB" "$B_FRP_PORT")
         SVC="backhaul-client-h${ID}"; CONF="${BACKHAUL_CONFIG_DIR}/client-h${ID}.toml"
-        backhaul_write_client_conf "$CONF" "$(hostport "$DIAL_ADDR" "$B_FRP_PORT")" "${B_TRANSPORT:-tcpmux}" "$B_TOKEN"
+        mkdir -p "$BACKHAUL_CONFIG_DIR"
+        backhaul_ensure_tls "$TRANSPORT"
+        backhaul_write_client_conf "$CONF" "$(hostport "$DIAL_ADDR" "$PORT")" "$TRANSPORT" "$TOKEN"
         setup_backhaul_client_systemd "$SVC" "$CONF" >/dev/null
         if [[ "$GRE_IF" != "none" ]]; then
             sed -i "s/After=network.target/After=network.target ${GRE_IF}.service/" "/etc/systemd/system/${SVC}.service" 2>/dev/null || true
             systemctl daemon-reload
+            systemctl restart "$SVC"
         fi
     fi
-    HUBS_F="$HUBS_FILE" python3 - "$ID" "$NAME" "$B_IRAN_PUB" "$B_ENGINE" "$SVC" "$CONF" "$GRE_IF" "$B_FRP_PORT" "${B_IRAN_GRE:-}" "${B_FOREIGN_GRE:-}" "${B_TRANSPORT:-}" "${B_PORTS:-}" "$DIAL_ADDR" <<'PYEOF'
+    HUBS_F="$HUBS_FILE" python3 - "$ID" "$NAME" "$REMOTE_PUB" "$ENGINE" "$SVC" "$CONF" "$GRE_IF" "$PORT" "${PEER_GRE:-}" "${LOCAL_GRE:-}" "$TRANSPORT" "$PORTS" "$DIAL_ADDR" <<'PYEOF'
 import json, os, sys
 f = os.environ["HUBS_F"]
 iid, name, pub, eng, svc, conf, gif, port, igre, fgre, tr, ports, dial = sys.argv[1:]
-d = json.load(open(f))
+try:
+    d = json.load(open(f))
+except Exception:
+    d = {}
 d.setdefault("hubs", []).append({"id": int(iid), "name": name, "iran_pub": pub, "engine": eng,
     "svc": svc, "conf": conf, "gre_if": gif, "port": int(port), "iran_gre": igre, "foreign_gre": fgre,
     "transport": tr, "ports": [int(x) for x in ports.replace("-", " ").replace(",", " ").split() if x.isdigit()],
     "dial": dial})
 tmp = f + ".tmp"
-json.dump(d, open(tmp, "w"), indent=2)
+with open(tmp, "w") as out: json.dump(d, out, indent=2)
 os.chmod(tmp, 0o600)
 os.replace(tmp, f)
 PYEOF
     sleep 2
     if systemctl is-active --quiet "$SVC"; then
-        echo -e "${GREEN}[OK] This server now also serves the Iran hub ${B_IRAN_PUB} ('${NAME}', ${SVC}, dialing ${DIAL_ADDR}).${NC}"
+        echo -e "${GREEN}[OK] This server now serves the Iran hub ${REMOTE_PUB} ('${NAME}', ${SVC}, dialing ${DIAL_ADDR}).${NC}"
     else
         echo -e "${YELLOW}[!] ${SVC} did not start yet: journalctl -u ${SVC}${NC}"
     fi
@@ -11508,16 +11350,7 @@ PYEOF
 if [[ $# -gt 0 ]]; then
     case "$1" in
         -h|--help|help) usage_cli; exit 0 ;;
-        bundle)
-            shift
-            case "${1:-}" in
-                inspect) shift; cli_bundle_inspect "$@" ;;
-                *) echo "Usage: hashem bundle inspect <bundle> [--show-token]"; exit 1 ;;
-            esac
-            exit $?
-            ;;
     esac
-
     check_root
     case "$1" in
         menu) main_menu ;;
