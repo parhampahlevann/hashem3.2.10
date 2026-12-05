@@ -5671,7 +5671,7 @@ setup_iran_server() {
     echo -e "${YELLOW}====================================================${NC}"
 
     local MY_PUBLIC_IP IP_IRAN IP_FOREIGN BIND_PORT TOKEN AUTO_TOKEN
-    local LOCAL_GRE PEER_GRE FRP_TRANSPORT INPUT_PORTS GP
+    local LOCAL_GRE="$IRAN_GRE_IP" PEER_GRE="$FOREIGN_GRE_IP" FRP_TRANSPORT INPUT_PORTS
     MY_PUBLIC_IP=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
     [[ -z "$MY_PUBLIC_IP" ]] && MY_PUBLIC_IP=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
     prompt_ip IP_IRAN "IRAN server public IP" "$MY_PUBLIC_IP"
@@ -5682,9 +5682,7 @@ setup_iran_server() {
 
     AUTO_TOKEN=$(gen_token32)
     prompt_token TOKEN "Shared authentication token (copy exactly to FOREIGN)" "$AUTO_TOKEN"
-    GP=$(gre_default_pair)
-    prompt_ip LOCAL_GRE "IRAN GRE internal IP" "${GP% *}"
-    prompt_ip PEER_GRE "FOREIGN GRE internal IP" "${GP#* }"
+    echo -e "${GREEN}[OK] GRE inner addresses are automatic:${NC} Iran ${CYAN}${LOCAL_GRE}${NC} / Foreign ${CYAN}${PEER_GRE}${NC}"
     echo "FRP transport: tcp / kcp / quic / websocket / wss"
     read -r -p "FRP transport [tcp]: " FRP_TRANSPORT
     FRP_TRANSPORT=${FRP_TRANSPORT:-tcp}
@@ -5796,8 +5794,9 @@ setup_foreign_server() {
     prompt_ip IP_IRAN "IRAN server public IP (same as entered on IRAN)" ""
     prompt_port SERVER_PORT "FRP control port (enter the exact value shown by IRAN)" ""
     prompt_required TOKEN "Shared authentication token (copy exact value from IRAN)"
-    prompt_ip LOCAL_GRE_SET "FOREIGN GRE internal IP (copy IRAN's FOREIGN GRE IP)" ""
-    prompt_ip PEER_GRE_SET "IRAN GRE internal IP (copy IRAN's local GRE IP)" ""
+    LOCAL_GRE_SET="$FOREIGN_GRE_IP"
+    PEER_GRE_SET="$IRAN_GRE_IP"
+    echo -e "${GREEN}[OK] GRE inner addresses are automatic:${NC} Foreign ${CYAN}${LOCAL_GRE_SET}${NC} / Iran ${CYAN}${PEER_GRE_SET}${NC}"
     while true; do
         read -r -p "FRP transport (enter the exact value shown by IRAN: tcp/kcp/quic/websocket/wss): " FRP_TRANSPORT
         case "$FRP_TRANSPORT" in
@@ -9329,7 +9328,8 @@ menu_backhaul() {
 # $1 = yes / no skips the question.
 setup_backhaul_iran_interactive() {
     pro_ok backhaul Backhaul || return 1
-    local use_gre="${1:-}" MYIP REMOTE_PUB PORT TOKEN TRANSPORT PORTS __in GP LOCAL_GRE PEER_GRE
+    local use_gre="${1:-}" MYIP REMOTE_PUB PORT TOKEN TRANSPORT PORTS __in
+    local LOCAL_GRE="$IRAN_GRE_IP" PEER_GRE="$FOREIGN_GRE_IP"
     local BH_ACCEPT_UDP=0 BH_UDP_PORT=""
     if [[ -z "$use_gre" ]]; then
         echo "Run Backhaul over a GRE tunnel?"
@@ -9348,9 +9348,7 @@ setup_backhaul_iran_interactive() {
     AUTO_TOKEN=$(gen_token32)
     prompt_token TOKEN "Shared authentication token (copy exactly to FOREIGN)" "$AUTO_TOKEN"
     if [[ "$use_gre" == "yes" ]]; then
-        GP=$(gre_default_pair)
-        prompt_ip LOCAL_GRE "IRAN GRE internal IP" "${GP% *}"
-        prompt_ip PEER_GRE "FOREIGN GRE internal IP" "${GP#* }"
+        echo -e "${GREEN}[OK] GRE inner addresses are automatic:${NC} Iran ${CYAN}${LOCAL_GRE}${NC} / Foreign ${CYAN}${PEER_GRE}${NC}"
     fi
     prompt_backhaul_udp "$TRANSPORT"
     echo -e "${CYAN}Backhaul port forwarding is configured on IRAN only. Use mapping syntax such as 443 or 443=8443; the left-hand port is public on Iran.${NC}"
@@ -9397,7 +9395,8 @@ setup_backhaul_foreign_interactive() {
 setup_gre_backhaul_foreign_interactive() {
     foreign_first_allowed || return 1
     pro_ok backhaul Backhaul || return 1
-    local LOCAL_PUB REMOTE_PUB PORT TOKEN LOCAL_GRE PEER_GRE TRANSPORT UDP_PORT
+    local LOCAL_PUB REMOTE_PUB PORT TOKEN TRANSPORT UDP_PORT
+    local LOCAL_GRE="$FOREIGN_GRE_IP" PEER_GRE="$IRAN_GRE_IP"
     local BH_ACCEPT_UDP=0 BH_UDP_PORT=""
     LOCAL_PUB=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
     [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
@@ -9407,8 +9406,7 @@ setup_gre_backhaul_foreign_interactive() {
     prompt_port PORT "Backhaul control port (enter the exact value shown by IRAN)" ""
     prompt_backhaul_transport TRANSPORT required
     prompt_required TOKEN "Shared authentication token shown by IRAN"
-    prompt_ip LOCAL_GRE "FOREIGN GRE internal IP (copy the FOREIGN GRE IP shown by IRAN)" ""
-    prompt_ip PEER_GRE "IRAN GRE internal IP (copy the IRAN GRE IP shown by IRAN)" ""
+    echo -e "${GREEN}[OK] GRE inner addresses are automatic:${NC} Foreign ${CYAN}${LOCAL_GRE}${NC} / Iran ${CYAN}${PEER_GRE}${NC}"
     prompt_backhaul_udp "$TRANSPORT" required
     if [[ "${BH_ACCEPT_UDP:-0}" == 1 && "$TRANSPORT" != tcp && "$TRANSPORT" != udp ]]; then
         prompt_required UDP_PORT "UDP companion control port shown by IRAN"
@@ -9689,7 +9687,7 @@ page_status() {
 menu_setup() {
     local c
     while true; do
-        ui_menu c "Setup" "Select the server role. Start with Iran; copy its exact connection values to the foreign client. Backhaul port mappings are configured on Iran." \
+        ui_menu c "Setup" "Select the server role. GRE addresses are automatic: Iran 10.10.10.2, Foreign 10.10.10.1. Start with Iran; Backhaul port mappings are configured on Iran." \
             "-|Iran server" \
             "1|GRE + FRP server|Create the GRE link and FRP listener; publish the public ports on Iran." \
             "2|GRE + Backhaul server [PRO]|Create GRE + Backhaul; define the forwarded ports on Iran." \
@@ -10324,12 +10322,12 @@ usage_cli() {
     cat <<EOF
 Usage:
   hashem                                    # terminal-only app: arrows, Enter, Esc
-  hashem setup-iran --local-pub IP --remote-pub IP [--frp-port N] [--local-gre IP] [--peer-gre IP] [--token T] [--ports "443, 2083"] [--frp-transport tcp|kcp|quic|websocket|wss] [--force]
-  hashem setup-foreign --local-pub IP --remote-pub IP --frp-port N --token T --ports "443, 2083" [--local-gre IP] [--peer-gre IP] [--frp-transport tcp|kcp|quic|websocket|wss] [--force]
+  hashem setup-iran --local-pub IP --remote-pub IP [--frp-port N] [--token T] [--ports "443, 2083"] [--frp-transport tcp|kcp|quic|websocket|wss] [--force]  # GRE defaults: Iran 10.10.10.2, Foreign 10.10.10.1
+  hashem setup-foreign --local-pub IP --remote-pub IP --frp-port N --token T --ports "443, 2083" [--frp-transport tcp|kcp|quic|websocket|wss] [--force]  # GRE defaults: Foreign 10.10.10.1, Iran 10.10.10.2
   hashem setup-backhaul-iran --remote-pub IP --port P [--transport T] [--token K] [--ports "..."] [--udp]
   hashem setup-backhaul-foreign --local-pub IP --remote-pub IP --port P --token K [--transport T] [--udp [--udp-port P]]
-  hashem setup-gre-backhaul-iran --remote-pub IP --port P [--transport T] [--local-gre IP] [--peer-gre IP] [--ports "..."] [--udp]
-  hashem setup-gre-backhaul-foreign --local-pub IP --remote-pub IP --port P --token K [--local-gre IP] [--peer-gre IP] [--transport T] [--udp [--udp-port P]]
+  hashem setup-gre-backhaul-iran --remote-pub IP --port P [--transport T] [--ports "..."] [--udp]  # GRE defaults: Iran 10.10.10.2, Foreign 10.10.10.1
+  hashem setup-gre-backhaul-foreign --local-pub IP --remote-pub IP --port P --token K [--transport T] [--udp [--udp-port P]]  # GRE defaults: Foreign 10.10.10.1, Iran 10.10.10.2
   hashem add-backhaul-peer --remote-pub IP --port P --transport T --token K --ports "..." [--no-gre]
   hashem add-peer --local-pub IP --remote-pub IP [--frp-port N] --token T --local-gre IP --peer-gre IP --ports "443, 2083" [--name LABEL]
   hashem remove-peer --id N [--force] | edit-peer --id N [--name L] [--remote-pub IP] [--carrier C] [--ports "..."] | edit-peer-ports --id N --ports "443, 2083" | peer-list | peer-token --id N
@@ -10384,7 +10382,7 @@ cli_setup_iran() {
     LOCAL_PUB=${LOCAL_PUB:-$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')}
     [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
     FRP_PORT=${FRP_PORT:-$(gen_random_port)}
-    [[ -n "$LOCAL_GRE" ]] || { GP=$(gre_default_pair); LOCAL_GRE=${GP% *}; PEER_GRE=${PEER_GRE:-${GP#* }}; }
+    LOCAL_GRE=${LOCAL_GRE:-$IRAN_GRE_IP}
     PEER_GRE=${PEER_GRE:-$(gre_other_end "$LOCAL_GRE")}
     validate_setup_common "$LOCAL_PUB" "$REMOTE_PUB" "$FRP_PORT" "$LOCAL_GRE" || return 1
     is_valid_ip "$PEER_GRE" || { echo -e "${RED}[!] Invalid peer GRE IP: '$PEER_GRE'${NC}"; return 1; }
@@ -10548,7 +10546,7 @@ cli_setup_gre_backhaul_iran() {
     LOCAL_PUB=${LOCAL_PUB:-$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')}
     [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
     PORT=${PORT:-$(gen_random_port)}
-    [[ -n "$LOCAL_GRE" ]] || { GP=$(gre_default_pair); LOCAL_GRE=${GP% *}; PEER_GRE=${PEER_GRE:-${GP#* }}; }
+    LOCAL_GRE=${LOCAL_GRE:-$IRAN_GRE_IP}
     PEER_GRE=${PEER_GRE:-$(gre_other_end "$LOCAL_GRE")}
     validate_setup_common "$LOCAL_PUB" "$REMOTE_PUB" "$PORT" "$LOCAL_GRE" || return 1
     is_valid_ip "$PEER_GRE" || { echo -e "${RED}[!] Invalid peer GRE IP: '$PEER_GRE'${NC}"; return 1; }
