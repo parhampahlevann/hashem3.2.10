@@ -39,8 +39,8 @@ CONFIG_DIR="/etc/frp"
 DEFAULT_FRP_VERSION="0.71.0"
 
 # Default GRE internal IPs (/30 subnet)
-IRAN_GRE_IP="10.10.10.2"
-FOREIGN_GRE_IP="10.10.10.1"
+IRAN_GRE_IP="10.79.0.2"
+FOREIGN_GRE_IP="10.79.0.1"
 TUNNEL_NAME="gre-tunnel"
 PANEL_CONFIG_DIR="${GRE_PANEL_DIR:-/etc/gre-panel}"
 WATCHDOG_FILE="${PANEL_CONFIG_DIR}/watchdog.json"
@@ -1230,7 +1230,7 @@ gre_dev_ends() {
 }
 
 # gre6_ula INNER: "LOCAL REMOTE", the sit's private IPv6 ends. They come from
-# the tunnel's inner /30 (10.10.10.2 and .1 -> fd68:6173:a0a:a00::2 and ::1),
+# the tunnel's inner /30 (10.79.0.2 and .1 -> fd68:6173:a0a:a00::2 and ::1),
 # so both servers pick the same /64 without exchanging anything.
 gre6_ula() {
     local a b c d base peer
@@ -1358,9 +1358,9 @@ carrier_apply() {
                     if [[ -n "$DEV_IP" ]]; then
                         :
                     elif [[ -f "/etc/frp/frps.toml" ]]; then
-                        DEV_IP="10.10.10.2/30"
+                        DEV_IP="10.79.0.2/30"
                     elif [[ -f "/etc/frp/frpc.toml" ]]; then
-                        DEV_IP="10.10.10.1/30"
+                        DEV_IP="10.79.0.1/30"
                     fi
                 fi
             fi
@@ -1370,6 +1370,18 @@ carrier_apply() {
             TARGET_MTU=$(gre_mtu_for "$TARGET_MTU")
 
             local CHANGED=0
+            local OUTER_FAMILY="$(gre6_get "$dev" OUTER_FAMILY)"
+            if [[ "$OUTER_FAMILY" == ipv6 || ( "$(gre_dev_kind "$dev")" == ip6gre && -n "$(gre6_get "$dev" REMOTE6)" ) ]]; then
+                # Native IPv6 GRE is already the direct carrier. IPv4 GRE FOU/WSS
+                # encapsulation cannot be applied to an ip6gre device; keep it intact.
+                if [[ "$TARGET" != direct ]]; then
+                    echo -e "${YELLOW}[!] Carrier ${TARGET} is not supported for native IPv6 GRE; keeping direct IPv6 GRE.${NC}"
+                fi
+                ip link set dev "$dev" up mtu "$TARGET_MTU" >/dev/null 2>&1 || true
+                [[ -n "$DEV_IP" ]] && ip -4 addr replace "$DEV_IP" dev "$dev" >/dev/null 2>&1 || true
+                ANY_APPLIED=1
+                continue
+            fi
             # 6to4 / 4in6, or back from them: another kind of device
             if [[ "$TARGET" == 6to4 || "$TARGET" == 4in6 || "$(gre_dev_kind "$dev")" == ip6gre ]]; then
                 if gre6_rebuild "$dev" "$TARGET" "$DEV_IP"; then
@@ -1548,6 +1560,67 @@ except Exception:
     echo "$NEXT"
 }
 
+ip_family_of() { # IP -> 4 | 6 | empty
+    if is_valid_ip6 "${1:-}"; then echo 6
+    elif is_valid_ip "${1:-}"; then echo 4
+    else return 1; fi
+}
+
+require_same_ip_family() { # localIP remoteIP [label]
+    local lf rf
+    lf=$(ip_family_of "$1") || { echo -e "${RED}[!] Invalid address: '$1'${NC}"; return 1; }
+    rf=$(ip_family_of "$2") || { echo -e "${RED}[!] Invalid address: '$2'${NC}"; return 1; }
+    [[ "$lf" == "$rf" ]] || {
+        echo -e "${RED}[!] ${3:-Tunnel endpoints} must use the same IP family. Local is IPv${lf}, remote is IPv${rf}.${NC}"
+        return 1
+    }
+}
+
+detect_public_ip() { # family 4|6; returns an address if reachable
+    local family="${1:-4}" ip=""
+    if [[ "$family" == 6 ]]; then
+        ip=$(ip -6 route get 2606:4700:4700::1111 2>/dev/null | awk '/src/ {for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+        [[ -n "$ip" ]] || ip=$(curl -6 -fsSL --connect-timeout 4 --max-time 7 https://api64.ipify.org 2>/dev/null || true)
+        is_valid_ip6 "$ip" && { echo "$ip"; return 0; }
+    else
+        ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1;i<=NF;i++) if ($i=="src") {print $(i+1); exit}}')
+        [[ -n "$ip" ]] || ip=$(curl -4 -fsSL --connect-timeout 4 --max-time 7 https://api.ipify.org 2>/dev/null || true)
+        is_valid_ip "$ip" && { echo "$ip"; return 0; }
+    fi
+    return 1
+}
+
+prompt_ip_family() { # varname; IPv4 remains the default
+    local __var="$1" __choice
+    echo "Select public connection address family:"
+    echo "  1) IPv4 (default; same as previous versions)"
+    echo "  2) IPv6"
+    read -r -p "Address family [1]: " __choice
+    case "$__choice" in
+        2|6) printf -v "$__var" '6' ;;
+        ''|1|4) printf -v "$__var" '4' ;;
+        *) echo -e "${RED}[!] Choose 1 for IPv4 or 2 for IPv6.${NC}"; return 1 ;;
+    esac
+}
+
+prompt_endpoint_ip() { # varname label family default
+    local __var="$1" __label="$2" __family="$3" __def="${4:-}" __in __valid
+    while true; do
+        if [[ -n "$__def" ]]; then read -r -p "$__label [Default: $__def]: " __in; __in=${__in:-$__def}
+        else read -r -p "$__label (IPv${__family}): " __in; fi
+        if [[ "$__family" == 6 ]]; then __valid=0; is_valid_ip6 "$__in" && __valid=1
+        else __valid=0; is_valid_ip "$__in" && __valid=1; fi
+        if [[ "$__valid" == 1 ]]; then printf -v "$__var" '%s' "$__in"; return 0; fi
+        echo -e "${RED}[!] Enter a valid IPv${__family} address.${NC}"
+    done
+}
+
+frp_bind_host() { [[ "$(ip_family_of "$1")" == 6 ]] && echo '::' || echo '0.0.0.0'; }
+frp_socket_host() { [[ "$(ip_family_of "$1")" == 6 ]] && echo '[::]' || echo '0.0.0.0'; }
+backhaul_listen_addr() { # host IP, port -> valid host:port literal
+    if [[ "$(ip_family_of "$1")" == 6 ]]; then printf '[::]:%s' "$2"; else printf '0.0.0.0:%s' "$2"; fi
+}
+
 prompt_ip() { # $1=varname $2=label $3=default (empty = required)
     local __var=$1 __label=$2 __def=$3 __in
     while true; do
@@ -1721,8 +1794,9 @@ gre_default_pair() {
 
 validate_setup_common() { # $1=local_pub $2=remote_pub $3=frp_port $4=local_gre
     local ok=1
-    is_valid_ip "$1" || { echo -e "${RED}[!] Invalid local public IP: '$1'${NC}"; ok=0; }
-    is_valid_ip "$2" || { echo -e "${RED}[!] Invalid remote public IP: '$2'${NC}"; ok=0; }
+    is_valid_ip_any "$1" || { echo -e "${RED}[!] Invalid local public IP: '$1'${NC}"; ok=0; }
+    is_valid_ip_any "$2" || { echo -e "${RED}[!] Invalid remote public IP: '$2'${NC}"; ok=0; }
+    require_same_ip_family "$1" "$2" || ok=0
     is_valid_port "$3" || { echo -e "${RED}[!] Invalid FRP port: '$3' (must be 1-65535)${NC}"; ok=0; }
     is_valid_ip "$4" || { echo -e "${RED}[!] Invalid local GRE IP: '$4'${NC}"; ok=0; }
     return $((1 - ok))
@@ -3129,76 +3203,76 @@ setup_gre_systemd() {
 # setup_gre_systemd() above is the legacy single-tunnel wrapper; peers call this
 # directly with gre-tN names so every tunnel is the same GRE, just N of them.
 setup_gre_iface() {
-    local IFNAME=$1
-    local LOCAL_IP=$2
-    local REMOTE_IP=$3
-    local GRE_INTERNAL_IP=$4
-    local CLEAN_GRE_IP="${GRE_INTERNAL_IP%/*}"
-    local PEER_INNER=$5
-
-    echo -e "${CYAN}[*] Configuring persistent GRE tunnel service (${IFNAME})...${NC}"
-
-    ensure_hashem_bin
-
-    local IP_BIN
-    IP_BIN=$(command -v ip || echo "/sbin/ip")
-    modprobe ip_gre >/dev/null 2>&1 || true
-    modprobe fou >/dev/null 2>&1 || true
-
-    # Tear down existing if present
-    "$IP_BIN" link del "$IFNAME" >/dev/null 2>&1 || "$IP_BIN" tunnel del "$IFNAME" >/dev/null 2>&1 || true
-
-    # Intelligent NAT / local IP handling:
-    # If LOCAL_IP is not bound directly to a local interface (common on cloud/NAT VPS in Iran),
-    # binding explicitly causes Linux kernel EADDRNOTAVAIL (Cannot assign requested address).
-    # In that case, use the interface IP that routes to REMOTE_IP, or wildcard (omit local).
-    local LOCAL_ARG=""
-    if [[ -n "$LOCAL_IP" ]] && "$IP_BIN" -o addr show 2>/dev/null | grep -qw "$LOCAL_IP"; then
-        LOCAL_ARG="local ${LOCAL_IP}"
+    local IFNAME="$1" LOCAL_IP="$2" REMOTE_IP="$3" GRE_INTERNAL_IP="$4"
+    local CLEAN_GRE_IP="${GRE_INTERNAL_IP%/*}" PEER_INNER="${5:-}" FAMILY LOCAL_SRC="" LOCAL_ARG=""
+    FAMILY=$(ip_family_of "$REMOTE_IP") || { echo -e "${RED}[!] Invalid GRE remote endpoint: $REMOTE_IP${NC}"; return 1; }
+    require_same_ip_family "$LOCAL_IP" "$REMOTE_IP" "GRE public endpoints" || return 1
+    if [[ "$FAMILY" == 6 ]]; then
+        [[ -d /proc/sys/net/ipv6 ]] || { echo -e "${RED}[!] IPv6 is disabled in this kernel.${NC}"; return 1; }
+        modprobe ipv6 >/dev/null 2>&1 || true
+        modprobe ip6_gre >/dev/null 2>&1 || true
     else
-        local NIC_IP
-        NIC_IP=$("$IP_BIN" route get "$REMOTE_IP" 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
-        if [[ -n "$NIC_IP" ]] && "$IP_BIN" -o addr show 2>/dev/null | grep -qw "$NIC_IP"; then
-            LOCAL_ARG="local ${NIC_IP}"
+        modprobe ip_gre >/dev/null 2>&1 || true
+    fi
+
+    echo -e "${CYAN}[*] Configuring persistent GRE tunnel service (${IFNAME}, IPv${FAMILY} outer transport)...${NC}"
+    ensure_hashem_bin
+    local IP_BIN; IP_BIN=$(command -v ip || echo /sbin/ip)
+
+    if [[ "$FAMILY" == 6 ]]; then
+        if [[ -n "$LOCAL_IP" ]] && "$IP_BIN" -6 -o addr show 2>/dev/null | grep -Fqw "$LOCAL_IP"; then
+            LOCAL_SRC="$LOCAL_IP"
         else
-            LOCAL_ARG=""
+            LOCAL_SRC=$($IP_BIN -6 route get "$REMOTE_IP" 2>/dev/null | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -n1)
+            [[ -n "$LOCAL_SRC" ]] || { echo -e "${RED}[!] No IPv6 source route to $REMOTE_IP. Configure a working IPv6 address/default route first.${NC}"; return 1; }
         fi
+        LOCAL_ARG="local ${LOCAL_SRC}"
+        gre6_set "$IFNAME" OUTER_FAMILY ipv6
+        gre6_set "$IFNAME" LOCAL6 "$LOCAL_SRC"
+        gre6_set "$IFNAME" REMOTE6 "$REMOTE_IP"
+        gre6_set "$IFNAME" LOCAL4 ""
+        gre6_set "$IFNAME" REMOTE4 ""
+    else
+        if [[ -n "$LOCAL_IP" ]] && "$IP_BIN" -4 -o addr show 2>/dev/null | grep -Fqw "$LOCAL_IP"; then
+            LOCAL_SRC="$LOCAL_IP"
+        else
+            LOCAL_SRC=$($IP_BIN -4 route get "$REMOTE_IP" 2>/dev/null | awk '/src/ {for(i=1;i<=NF;i++) if($i=="src") {print $(i+1); exit}}')
+        fi
+        [[ -n "$LOCAL_SRC" ]] && LOCAL_ARG="local ${LOCAL_SRC}"
+        gre6_set "$IFNAME" OUTER_FAMILY ipv4
+        gre6_set "$IFNAME" LOCAL4 "${LOCAL_SRC}"
+        gre6_set "$IFNAME" REMOTE4 "$REMOTE_IP"
+        gre6_set "$IFNAME" LOCAL6 ""
+        gre6_set "$IFNAME" REMOTE6 ""
     fi
 
     if [[ -z "$PEER_INNER" ]]; then
-        if [[ "$CLEAN_GRE_IP" =~ \.2$ ]]; then
-            PEER_INNER="${CLEAN_GRE_IP%.*}.1"
-        else
-            PEER_INNER="${CLEAN_GRE_IP%.*}.2"
-        fi
+        if [[ "$CLEAN_GRE_IP" =~ \.2$ ]]; then PEER_INNER="${CLEAN_GRE_IP%.*}.1"
+        else PEER_INNER="${CLEAN_GRE_IP%.*}.2"; fi
     fi
 
-    # Create systemd service for GRE
-    # Robust architecture:
-    # 1. Multi-fallback: try netlink `ip link add` (modern), then `ip tunnel add` (ioctl),
-    #    and if local address binding failed due to NAT/routing, retry without local arg.
-    # 2. Fixed TTL (255) without incompatible nopmtudisc (fixing root cause: ttl != 0 and nopmtudisc are incompatible).
-    # 3. Wrap hooks in /bin/sh -c with [ -x ... ] checks so systemd never exits with status 203/EXEC.
-    # 4. Use addr replace / add to avoid failure when address is already assigned.
-    # 5. Add direct point-to-point /32 route to the peer inner GRE IP.
-    cat <<EOF > /etc/systemd/system/${IFNAME}.service
+    "$IP_BIN" link del "$IFNAME" >/dev/null 2>&1 || "$IP_BIN" tunnel del "$IFNAME" >/dev/null 2>&1 || true
+    local CREATE_CMD
+    if [[ "$FAMILY" == 6 ]]; then
+        CREATE_CMD="${IP_BIN} link add ${IFNAME} type ip6gre ${LOCAL_ARG} remote ${REMOTE_IP} hoplimit 255 encaplimit none"
+        ip6tables -C INPUT -p 47 -s "$REMOTE_IP" -j ACCEPT 2>/dev/null || ip6tables -I INPUT 1 -p 47 -s "$REMOTE_IP" -j ACCEPT 2>/dev/null || true
+    else
+        CREATE_CMD="${IP_BIN} link add ${IFNAME} type gre ${LOCAL_ARG} remote ${REMOTE_IP} ttl 255"
+        iptables -C INPUT -p 47 -s "$REMOTE_IP" -j ACCEPT 2>/dev/null || iptables -I INPUT 1 -p 47 -s "$REMOTE_IP" -j ACCEPT 2>/dev/null || true
+    fi
+
+    cat > "/etc/systemd/system/${IFNAME}.service" <<EOF
 [Unit]
-Description=GRE Tunnel Interface
-After=network.target
+Description=GRE Tunnel Interface (${IFNAME}, IPv${FAMILY} outer)
+After=network.target network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStartPre=-/bin/sh -c "modprobe ip_gre 2>/dev/null; modprobe fou 2>/dev/null; if [ -x /usr/local/bin/hashem ]; then /usr/local/bin/hashem carrier-kernel-init 2>/dev/null; fi; true"
+ExecStartPre=-/bin/sh -c "modprobe $([[ "$FAMILY" == 6 ]] && echo ip6_gre || echo ip_gre) 2>/dev/null; true"
 ExecStartPre=-/bin/sh -c "${IP_BIN} link del ${IFNAME} 2>/dev/null || ${IP_BIN} tunnel del ${IFNAME} 2>/dev/null; true"
-ExecStart=/bin/sh -c '(\
-    ${IP_BIN} link add ${IFNAME} type gre ${LOCAL_ARG} remote ${REMOTE_IP} ttl 255 2>/dev/null || \
-    ${IP_BIN} tunnel add ${IFNAME} mode gre ${LOCAL_ARG} remote ${REMOTE_IP} ttl 255 2>/dev/null || \
-    ${IP_BIN} link add ${IFNAME} type gre remote ${REMOTE_IP} ttl 255 2>/dev/null || \
-    ${IP_BIN} tunnel add ${IFNAME} mode gre remote ${REMOTE_IP} ttl 255 2>/dev/null || true); \
-    ${IP_BIN} link set dev ${IFNAME} up mtu 1380 && \
-    (${IP_BIN} addr replace ${CLEAN_GRE_IP}/30 dev ${IFNAME} 2>/dev/null || ${IP_BIN} addr add ${CLEAN_GRE_IP}/30 dev ${IFNAME} 2>/dev/null || true) && \
-    (${IP_BIN} route replace ${PEER_INNER}/32 dev ${IFNAME} 2>/dev/null || true)'
+ExecStart=/bin/sh -c '(${CREATE_CMD} 2>/dev/null || ${IP_BIN} link add ${IFNAME} type $([[ "$FAMILY" == 6 ]] && echo ip6gre || echo gre) remote ${REMOTE_IP} $([[ "$FAMILY" == 6 ]] && echo "hoplimit 255 encaplimit none" || echo "ttl 255")) && ${IP_BIN} link set dev ${IFNAME} up mtu 1380 && (${IP_BIN} -4 addr replace ${CLEAN_GRE_IP}/30 dev ${IFNAME} 2>/dev/null || ${IP_BIN} -4 addr add ${CLEAN_GRE_IP}/30 dev ${IFNAME} 2>/dev/null) && ${IP_BIN} -4 route replace ${PEER_INNER}/32 dev ${IFNAME}'
 ExecStartPost=-/bin/sh -c "if [ -x /usr/local/bin/hashem ]; then /usr/local/bin/hashem carrier-apply-active ${IFNAME} 2>/dev/null; fi; true"
 ExecStop=-/bin/sh -c "${IP_BIN} link del ${IFNAME} 2>/dev/null || ${IP_BIN} tunnel del ${IFNAME} 2>/dev/null; true"
 
@@ -3208,55 +3282,36 @@ EOF
 
     systemctl daemon-reload
     systemctl reset-failed "${IFNAME}.service" >/dev/null 2>&1 || true
-    systemctl enable "${IFNAME}.service" >/dev/null 2>&1
+    systemctl enable "${IFNAME}.service" >/dev/null 2>&1 || true
     local GRE_STARTED=0
     if systemctl restart "${IFNAME}.service" >/dev/null 2>&1; then
-        if "$IP_BIN" link show "$IFNAME" >/dev/null 2>&1 && "$IP_BIN" -4 addr show dev "$IFNAME" 2>/dev/null | grep -q "${CLEAN_GRE_IP}"; then
-            GRE_STARTED=1
-        fi
+        if "$IP_BIN" link show "$IFNAME" >/dev/null 2>&1 && "$IP_BIN" -4 addr show dev "$IFNAME" 2>/dev/null | grep -Fq "$CLEAN_GRE_IP"; then GRE_STARTED=1; fi
     fi
-
     if [[ "$GRE_STARTED" -ne 1 ]]; then
-        # Direct fallback in bash if systemctl restart did not bring up interface
         "$IP_BIN" link del "$IFNAME" >/dev/null 2>&1 || "$IP_BIN" tunnel del "$IFNAME" >/dev/null 2>&1 || true
-        ( "$IP_BIN" link add "$IFNAME" type gre ${LOCAL_ARG} remote "$REMOTE_IP" ttl 255 2>/dev/null || \
-          "$IP_BIN" tunnel add "$IFNAME" mode gre ${LOCAL_ARG} remote "$REMOTE_IP" ttl 255 2>/dev/null || \
-          "$IP_BIN" link add "$IFNAME" type gre remote "$REMOTE_IP" ttl 255 2>/dev/null || \
-          "$IP_BIN" tunnel add "$IFNAME" mode gre remote "$REMOTE_IP" ttl 255 2>/dev/null || true )
-        "$IP_BIN" link set dev "$IFNAME" up mtu 1380 >/dev/null 2>&1 || true
-        ( "$IP_BIN" addr replace "${CLEAN_GRE_IP}/30" dev "$IFNAME" 2>/dev/null || "$IP_BIN" addr add "${CLEAN_GRE_IP}/30" dev "$IFNAME" 2>/dev/null || true )
-        ( "$IP_BIN" route replace "${PEER_INNER}/32" dev "$IFNAME" 2>/dev/null || true )
-
-        if "$IP_BIN" link show "$IFNAME" >/dev/null 2>&1 && "$IP_BIN" -4 addr show dev "$IFNAME" 2>/dev/null | grep -q "${CLEAN_GRE_IP}"; then
-            GRE_STARTED=1
+        if [[ "$FAMILY" == 6 ]]; then
+            "$IP_BIN" link add "$IFNAME" type ip6gre ${LOCAL_SRC:+local "$LOCAL_SRC"} remote "$REMOTE_IP" hoplimit 255 encaplimit none || return 1
+        else
+            "$IP_BIN" link add "$IFNAME" type gre ${LOCAL_SRC:+local "$LOCAL_SRC"} remote "$REMOTE_IP" ttl 255 || return 1
         fi
+        "$IP_BIN" link set dev "$IFNAME" up mtu 1380 || return 1
+        "$IP_BIN" -4 addr replace "${CLEAN_GRE_IP}/30" dev "$IFNAME" || return 1
+        "$IP_BIN" -4 route replace "${PEER_INNER}/32" dev "$IFNAME" 2>/dev/null || true
+        GRE_STARTED=1
     fi
-
     if [[ "$GRE_STARTED" -ne 1 ]]; then
-        echo -e "${RED}[!] GRE interface ${IFNAME} failed to start — check: ip tunnel show; journalctl -u ${IFNAME}.service${NC}"
-        journalctl -u "${IFNAME}.service" -n 5 --no-pager 2>/dev/null || true
+        echo -e "${RED}[!] GRE interface ${IFNAME} failed to start — check: journalctl -u ${IFNAME}.service${NC}"
+        journalctl -u "${IFNAME}.service" -n 8 --no-pager 2>/dev/null || true
         return 1
     fi
 
     carrier_apply_active "${IFNAME}" >/dev/null 2>&1 || true
-
-    # Safeguard: ensure GRE interface remains UP and has IP assigned after carrier apply
-    if ! "$IP_BIN" link show "$IFNAME" >/dev/null 2>&1 || ! "$IP_BIN" -4 addr show dev "$IFNAME" 2>/dev/null | grep -q "${CLEAN_GRE_IP}"; then
-        ( "$IP_BIN" link add "$IFNAME" type gre ${LOCAL_ARG} remote "$REMOTE_IP" ttl 255 2>/dev/null || \
-          "$IP_BIN" tunnel add "$IFNAME" mode gre ${LOCAL_ARG} remote "$REMOTE_IP" ttl 255 2>/dev/null || \
-          "$IP_BIN" link add "$IFNAME" type gre remote "$REMOTE_IP" ttl 255 2>/dev/null || \
-          "$IP_BIN" tunnel add "$IFNAME" mode gre remote "$REMOTE_IP" ttl 255 2>/dev/null || true )
-        "$IP_BIN" link set dev "$IFNAME" up mtu 1380 >/dev/null 2>&1 || true
-        ( "$IP_BIN" addr replace "${CLEAN_GRE_IP}/30" dev "$IFNAME" 2>/dev/null || "$IP_BIN" addr add "${CLEAN_GRE_IP}/30" dev "$IFNAME" 2>/dev/null || true )
-        ( "$IP_BIN" route replace "${PEER_INNER}/32" dev "$IFNAME" 2>/dev/null || true )
-    fi
-
-    # Enable packet forwarding & MSS clamping to avoid fragmentation
-    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
-    iptables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu >/dev/null 2>&1 || true
+    "$IP_BIN" link set dev "$IFNAME" up mtu "$(gre_mtu_for 1380)" >/dev/null 2>&1 || true
+    "$IP_BIN" -4 addr replace "${CLEAN_GRE_IP}/30" dev "$IFNAME" >/dev/null 2>&1 || true
+    "$IP_BIN" -4 route replace "${PEER_INNER}/32" dev "$IFNAME" >/dev/null 2>&1 || true
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
     mss_clamp_set POSTROUTING
-
-    echo -e "${GREEN}[OK] GRE Tunnel service active with IP ${CLEAN_GRE_IP} (MTU $(gre_mtu_for 1380), MSS $(gre_mss)).${NC}"
+    echo -e "${GREEN}[OK] GRE ${IFNAME} active: IPv${FAMILY} outer (${LOCAL_IP} -> ${REMOTE_IP}), inner ${CLEAN_GRE_IP} (MTU $(gre_mtu_for 1380), MSS $(gre_mss)).${NC}"
 }
 
 # Retire features removed from this release (chaff pinger, DPI shield). Older installs may still
@@ -3838,7 +3893,7 @@ wss_front_port() {
 # frps_wss_front_ensure <suffix> <control_port>: (re)create + start the
 # TLS front unit frps-wss<suffix>.service (idempotent).
 frps_wss_front_ensure() {
-    local SUF="$1" CPORT="$2"
+    local SUF="$1" CPORT="$2" LOCAL_PUBLIC="${3:-}"
     local FPORT SVC="frps-wss${1}" PBIN="${HASHEM_CORE_BIN:-/usr/local/bin/hashem-core}"
     FPORT=$(wss_front_port "$CPORT")
     if [[ ! -x "$PBIN" ]]; then
@@ -3857,7 +3912,7 @@ Restart=always
 RestartSec=3s
 LimitNOFILE=1048576
 CPUWeight=100
-ExecStart=${PBIN} tls-proxy -listen 0.0.0.0:${FPORT} -target 127.0.0.1:${CPORT}
+ExecStart=${PBIN} tls-proxy -listen $(frp_socket_host "${LOCAL_PUBLIC:-0.0.0.0}"):${FPORT} -target 127.0.0.1:${CPORT}
 
 [Install]
 WantedBy=multi-user.target
@@ -4121,8 +4176,11 @@ setup_iran_server_noninteractive() {
     local QUIC_PORT=$((BIND_PORT + 1))
     if [[ "$QUIC_PORT" -gt 65535 ]]; then QUIC_PORT=$((BIND_PORT - 1)); fi
     mkdir -p "${CONFIG_DIR}"
+    printf '%s\n' "$IP_IRAN" > "${CONFIG_DIR}/server_public_ip"
+    chmod 600 "${CONFIG_DIR}/server_public_ip" 2>/dev/null || true
     cat <<EOF > "${CONFIG_DIR}/frps.toml"
-bindAddr = "0.0.0.0"
+bindAddr = "$(frp_bind_host "$IP_IRAN")"
+proxyBindAddr = "$(frp_bind_host "$IP_IRAN")"
 bindPort = ${BIND_PORT}
 kcpBindPort = ${BIND_PORT}
 quicBindPort = ${QUIC_PORT}
@@ -4192,7 +4250,7 @@ EOF
 
     # 3b. WSS transport needs a TLS front for frps (uses the Hashem CLI core installed above)
     if [[ "$FRP_TRANSPORT" == "wss" ]]; then
-        frps_wss_front_ensure "" "$BIND_PORT" || { STATUS_FRP="FAILED"; FRP_ERR="WSS TLS front failed to start"; }
+        frps_wss_front_ensure "" "$BIND_PORT" "$IP_IRAN" || { STATUS_FRP="FAILED"; FRP_ERR="WSS TLS front failed to start"; }
     else
         frps_wss_front_remove ""
     fi
@@ -4521,7 +4579,7 @@ setup_backhaul_iran_server_noninteractive() {
 
     if [[ "$STATUS_BH" == "OK" ]]; then
         mkdir -p "${BACKHAUL_CONFIG_DIR}"
-        backhaul_write_server_conf "${BACKHAUL_CONFIG_DIR}/config.toml" "0.0.0.0:${BIND_PORT}" "$TRANSPORT" "$TOKEN" "$PORTS"
+        backhaul_write_server_conf "${BACKHAUL_CONFIG_DIR}/config.toml" "$(backhaul_listen_addr "$IP_IRAN" "$BIND_PORT")" "$TRANSPORT" "$TOKEN" "$PORTS"
         setup_backhaul_server_systemd "backhaul-server" "${BACKHAUL_CONFIG_DIR}/config.toml"
 
         local _bh_ok=0
@@ -4694,7 +4752,7 @@ setup_gre_backhaul_iran_server_noninteractive() {
 
     if [[ "$STATUS_BH" == "OK" ]]; then
         mkdir -p "${BACKHAUL_CONFIG_DIR}"
-        backhaul_write_server_conf "${BACKHAUL_CONFIG_DIR}/config.toml" "0.0.0.0:${BIND_PORT}" "$TRANSPORT" "$TOKEN" "$PORTS"
+        backhaul_write_server_conf "${BACKHAUL_CONFIG_DIR}/config.toml" "$(backhaul_listen_addr "$IP_IRAN" "$BIND_PORT")" "$TRANSPORT" "$TOKEN" "$PORTS"
         setup_backhaul_server_systemd "backhaul-server" "${BACKHAUL_CONFIG_DIR}/config.toml"
         sed -i "s/After=network.target/After=network.target ${TUNNEL_NAME}.service/" /etc/systemd/system/backhaul-server.service 2>/dev/null || true
         systemctl daemon-reload
@@ -5014,14 +5072,15 @@ remove_hashem_tunnel_ifaces() {
 }
 
 peer_write_frps() {
-    local SUF=$1 BIND_PORT=$2 TOKEN=$3
+    local SUF=$1 BIND_PORT=$2 TOKEN=$3 LOCAL_PUB="${4:-}"
     local _POOL MAX_POOL
     read -r _POOL MAX_POOL <<< "$(pool_effective_values)"
     # same kcp/quic listeners as setup-iran, so kcp/quic peers can connect
     local QUIC_PORT=$((BIND_PORT + 1))
     (( QUIC_PORT > 65535 )) && QUIC_PORT=$((BIND_PORT - 1))
     cat <<EOF > "${CONFIG_DIR}/frps${SUF}.toml"
-bindAddr = "0.0.0.0"
+bindAddr = "$(frp_bind_host "${LOCAL_PUB:-0.0.0.0}")"
+proxyBindAddr = "$(frp_bind_host "${LOCAL_PUB:-0.0.0.0}")"
 bindPort = ${BIND_PORT}
 kcpBindPort = ${BIND_PORT}
 quicBindPort = ${QUIC_PORT}
@@ -5146,13 +5205,13 @@ cli_add_peer() {
         # one tunnel among others, under its own names.
         setup_gre_systemd "$LOCAL_PUB" "$REMOTE_PUB" "$LOCAL_GRE" "$PEER_GRE"
         [[ "$POOLED" == 1 ]] && LB_BIND_ADDR=$(lb_addr_for_svc frps)
-        peer_write_frps "" "$FRP_PORT" "$TOKEN"
+        peer_write_frps "" "$FRP_PORT" "$TOKEN" "$LOCAL_PUB"
         GRE_IF="$TUNNEL_NAME"; FRPS_SVC="frps"; LEGACY=true
         else
         GRE_IF="gre-t${ID}"; FRPS_SVC="frps-${ID}"; LEGACY=false
         setup_gre_iface "$GRE_IF" "$LOCAL_PUB" "$REMOTE_PUB" "$LOCAL_GRE" "$PEER_GRE"
         [[ "$POOLED" == 1 ]] && LB_BIND_ADDR=$(lb_addr_for_svc "frps-${ID}")
-        peer_write_frps "-${ID}" "$FRP_PORT" "$TOKEN"
+        peer_write_frps "-${ID}" "$FRP_PORT" "$TOKEN" "$LOCAL_PUB"
         # point the new unit at the right interface
         sed -i "s/After=network.target/After=network.target ${GRE_IF}.service/" /etc/systemd/system/${FRPS_SVC}.service
         systemctl daemon-reload; systemctl restart "$FRPS_SVC"
@@ -5171,7 +5230,7 @@ cli_add_peer() {
     fi
     if [[ "${PEER_FRP_TRANSPORT:-tcp}" == "wss" ]]; then
         local _fsuf=""; [[ "$LEGACY" == "true" ]] || _fsuf="-${ID}"
-        frps_wss_front_ensure "$_fsuf" "$FRP_PORT" || echo -e "${YELLOW}[!] WSS TLS front could not be started for this peer.${NC}"
+        frps_wss_front_ensure "$_fsuf" "$FRP_PORT" "$LOCAL_PUB" || echo -e "${YELLOW}[!] WSS TLS front could not be started for this peer.${NC}"
     fi
     # registry record (ports as JSON array)
     local PORTS_JSON
@@ -5306,14 +5365,15 @@ cli_add_backhaul_peer() {
     TRANSPORT=${TRANSPORT:-tcpmux}
     backhaul_setup_guard "$TRANSPORT" "$PORTS" || return 1
     PORTS=$BH_PORTS_NORM
-    LOCAL_PUB=${LOCAL_PUB:-$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')}
-    [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
+    LOCAL_PUB=${LOCAL_PUB:-$(detect_public_ip "$(ip_family_of "$REMOTE_PUB")" 2>/dev/null)}
     PORT=${PORT:-$(gen_random_port)}
     if [[ "$NO_GRE" -eq 1 ]]; then
         is_valid_ip_any "$LOCAL_PUB" || { echo -e "${RED}[!] Invalid local IP: '$LOCAL_PUB'${NC}"; return 1; }
+        [[ -z "$REMOTE_PUB" ]] || { is_valid_ip_any "$REMOTE_PUB" && require_same_ip_family "$LOCAL_PUB" "$REMOTE_PUB" "Backhaul public endpoints"; } || return 1
     else
-        is_valid_ip "$LOCAL_PUB" || { echo -e "${RED}[!] GRE needs this server's IPv4 address, got '$LOCAL_PUB'${NC}"; return 1; }
-        [[ -z "$REMOTE_PUB" ]] || is_valid_ip "$REMOTE_PUB" || { echo -e "${RED}[!] GRE needs the foreign server's IPv4 address, got '$REMOTE_PUB'${NC}"; return 1; }
+        is_valid_ip_any "$LOCAL_PUB" || { echo -e "${RED}[!] Invalid local public IP '$LOCAL_PUB'${NC}"; return 1; }
+        [[ -z "$REMOTE_PUB" ]] || is_valid_ip_any "$REMOTE_PUB" || { echo -e "${RED}[!] Invalid foreign public IP '$REMOTE_PUB'${NC}"; return 1; }
+        [[ -z "$REMOTE_PUB" ]] || require_same_ip_family "$LOCAL_PUB" "$REMOTE_PUB" "GRE public endpoints" || return 1
     fi
     is_valid_port "$PORT" || { echo -e "${RED}[!] Invalid control port: '$PORT'${NC}"; return 1; }
     if grep -q "\"remote_pub\": *\"${REMOTE_PUB}\"" "$PEERS_FILE" 2>/dev/null; then
@@ -5348,7 +5408,7 @@ cli_add_backhaul_peer() {
     if [[ "$NO_GRE" -eq 1 ]]; then
         ENGINE="backhaul"
         GRE_IF="none"
-        backhaul_write_server_conf "$CONF_FILE" "0.0.0.0:${PORT}" "$TRANSPORT" "$TOKEN" "$PORTS"
+        backhaul_write_server_conf "$CONF_FILE" "$(backhaul_listen_addr "$LOCAL_PUB" "$PORT")" "$TRANSPORT" "$TOKEN" "$PORTS"
         setup_backhaul_server_systemd "$SVC_NAME" "$CONF_FILE"
     else
         ENGINE="gre-backhaul"
@@ -5362,7 +5422,7 @@ cli_add_backhaul_peer() {
             GRE_IF="gre-t${ID}"
             setup_gre_iface "$GRE_IF" "$LOCAL_PUB" "$REMOTE_PUB" "$LOCAL_GRE" "$PEER_GRE"
         fi
-        backhaul_write_server_conf "$CONF_FILE" "0.0.0.0:${PORT}" "$TRANSPORT" "$TOKEN" "$PORTS"
+        backhaul_write_server_conf "$CONF_FILE" "$(backhaul_listen_addr "$LOCAL_PUB" "$PORT")" "$TRANSPORT" "$TOKEN" "$PORTS"
         setup_backhaul_server_systemd "$SVC_NAME" "$CONF_FILE"
         sed -i "s/After=network.target/After=network.target ${GRE_IF}.service/" "/etc/systemd/system/${SVC_NAME}.service" 2>/dev/null || true
         systemctl daemon-reload; systemctl restart "$SVC_NAME"
@@ -5485,7 +5545,8 @@ cli_edit_peer() {
         if [[ "$CUR_GIF" == "none" ]]; then # Backhaul without GRE: either family
             is_valid_ip_any "$REMOTE_PUB" || { echo -e "${RED}[!] Invalid remote public IP: ${REMOTE_PUB}${NC}"; return 1; }
         else
-            is_valid_ip "$REMOTE_PUB" || { echo -e "${RED}[!] Invalid remote public IP: ${REMOTE_PUB} (GRE needs IPv4)${NC}"; return 1; }
+            is_valid_ip_any "$REMOTE_PUB" || { echo -e "${RED}[!] Invalid remote public IP: ${REMOTE_PUB}${NC}"; return 1; }
+            require_same_ip_family "$LOCAL_PUB" "$REMOTE_PUB" "Peer GRE endpoints" || return 1
         fi
         PEERS_F="$PEERS_FILE" PEER_ID="$ID" NEW_IP="$REMOTE_PUB" python3 <<'PYEOF'
 import json, os, sys
@@ -5669,27 +5730,24 @@ setup_iran_server() {
     echo -e "\n${YELLOW}====================================================${NC}"
     echo -e "${YELLOW}       STEP 1: CONFIGURING IRAN SERVER (GRE + FRPS)  ${NC}"
     echo -e "${YELLOW}====================================================${NC}"
-
-    local MY_PUBLIC_IP IP_IRAN IP_FOREIGN BIND_PORT TOKEN AUTO_TOKEN
+    local FAMILY MY_PUBLIC_IP IP_IRAN IP_FOREIGN BIND_PORT TOKEN AUTO_TOKEN
     local LOCAL_GRE="$IRAN_GRE_IP" PEER_GRE="$FOREIGN_GRE_IP" FRP_TRANSPORT INPUT_PORTS
-    MY_PUBLIC_IP=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
-    [[ -z "$MY_PUBLIC_IP" ]] && MY_PUBLIC_IP=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
-    prompt_ip IP_IRAN "IRAN server public IP" "$MY_PUBLIC_IP"
-    prompt_ip IP_FOREIGN "FOREIGN client public IP" ""
-
+    prompt_ip_family FAMILY || return 1
+    MY_PUBLIC_IP=$(detect_public_ip "$FAMILY" 2>/dev/null || true)
+    prompt_endpoint_ip IP_IRAN "IRAN server public IP" "$FAMILY" "$MY_PUBLIC_IP"
+    prompt_endpoint_ip IP_FOREIGN "FOREIGN client public IP" "$FAMILY" ""
     prompt_port BIND_PORT "FRP control port on IRAN" "$(gen_random_port)"
     BIND_PORT=$(ensure_port_available "$BIND_PORT" "FRP control port" 0) || return 1
-
     AUTO_TOKEN=$(gen_token32)
     prompt_token TOKEN "Shared authentication token (copy exactly to FOREIGN)" "$AUTO_TOKEN"
     echo -e "${GREEN}[OK] GRE inner addresses are automatic:${NC} Iran ${CYAN}${LOCAL_GRE}${NC} / Foreign ${CYAN}${PEER_GRE}${NC}"
+    echo -e "${GREEN}[OK] Outer transport family: IPv${FAMILY}${NC}"
     echo "FRP transport: tcp / kcp / quic / websocket / wss"
     read -r -p "FRP transport [tcp]: " FRP_TRANSPORT
     FRP_TRANSPORT=${FRP_TRANSPORT:-tcp}
     case "$FRP_TRANSPORT" in tcp|kcp|quic|websocket|wss) ;; *) echo -e "${RED}[!] Unsupported FRP transport.${NC}"; return 1 ;; esac
     echo -e "${CYAN}Public forwarded ports are opened on IRAN. FRPC proxy entries are created on FOREIGN using this exact same list.${NC}"
     prompt_ports INPUT_PORTS "Public ports to expose on IRAN (copy the exact list to FOREIGN)"
-
     setup_iran_server_noninteractive "$IP_IRAN" "$IP_FOREIGN" "$BIND_PORT" "$TOKEN" "$LOCAL_GRE" "$PEER_GRE" "$INPUT_PORTS" "$FRP_TRANSPORT"
 }
 
@@ -5699,12 +5757,13 @@ menu_add_peer() {
     peer_init
     USED=$(peer_ports_used 2>/dev/null)
     [[ -n "$USED" ]] && echo -e "${CYAN}Already claimed reverse ports: ${USED}${NC}"
-    local MYIP
-    MYIP=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
+    local FAMILY MYIP
+    prompt_ip_family FAMILY || return 1
+    MYIP=$(detect_public_ip "$FAMILY" 2>/dev/null || true)
     local NAME IP_FOREIGN PORT CPORT TOKEN LGRE PGRE PPORTS FRP_TRANSPORT
-    read -p "Peer name (e.g. germany-1) [Enter for auto]: " NAME
-    prompt_ip LOCAL_IRAN "Enter IRAN Server Public IP" "$MYIP"
-    prompt_ip IP_FOREIGN "Enter FOREIGN Server Public IP" ""
+    read -r -p "Peer name (e.g. germany-1) [Enter for auto]: " NAME
+    prompt_endpoint_ip LOCAL_IRAN "Enter IRAN Server Public IP" "$FAMILY" "$MYIP"
+    prompt_endpoint_ip IP_FOREIGN "Enter FOREIGN Server Public IP" "$FAMILY" ""
     # suggest next free control port + GRE pair
     local NEXT_ID SU_FP SU_LG SU_PG
     NEXT_ID=$(peer_next_id 2>/dev/null || echo 2)
@@ -5787,28 +5846,24 @@ setup_foreign_server() {
     echo -e "\n${YELLOW}====================================================${NC}"
     echo -e "${YELLOW}   FOREIGN CLIENT: GRE + FRP${NC}"
     echo -e "${YELLOW}====================================================${NC}"
-    local MY_PUBLIC_IP IP_FOREIGN IP_IRAN SERVER_PORT TOKEN INPUT_PORTS LOCAL_GRE_SET PEER_GRE_SET FRP_TRANSPORT
-    MY_PUBLIC_IP=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
-    [[ -z "$MY_PUBLIC_IP" ]] && MY_PUBLIC_IP=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
-    prompt_ip IP_FOREIGN "FOREIGN client public IP" "$MY_PUBLIC_IP"
-    prompt_ip IP_IRAN "IRAN server public IP (same as entered on IRAN)" ""
+    local FAMILY MY_PUBLIC_IP IP_FOREIGN IP_IRAN SERVER_PORT TOKEN INPUT_PORTS LOCAL_GRE_SET PEER_GRE_SET FRP_TRANSPORT
+    prompt_ip_family FAMILY || return 1
+    MY_PUBLIC_IP=$(detect_public_ip "$FAMILY" 2>/dev/null || true)
+    prompt_endpoint_ip IP_FOREIGN "FOREIGN client public IP" "$FAMILY" "$MY_PUBLIC_IP"
+    prompt_endpoint_ip IP_IRAN "IRAN server public IP (same IPv${FAMILY} family selected on IRAN)" "$FAMILY" ""
     prompt_port SERVER_PORT "FRP control port (enter the exact value shown by IRAN)" ""
     prompt_required TOKEN "Shared authentication token (copy exact value from IRAN)"
-    LOCAL_GRE_SET="$FOREIGN_GRE_IP"
-    PEER_GRE_SET="$IRAN_GRE_IP"
+    LOCAL_GRE_SET="$FOREIGN_GRE_IP"; PEER_GRE_SET="$IRAN_GRE_IP"
     echo -e "${GREEN}[OK] GRE inner addresses are automatic:${NC} Foreign ${CYAN}${LOCAL_GRE_SET}${NC} / Iran ${CYAN}${PEER_GRE_SET}${NC}"
+    echo -e "${GREEN}[OK] Outer transport family: IPv${FAMILY}${NC}"
     while true; do
-        read -r -p "FRP transport (enter the exact value shown by IRAN: tcp/kcp/quic/websocket/wss): " FRP_TRANSPORT
-        case "$FRP_TRANSPORT" in
-            tcp|kcp|quic|websocket|wss) break ;;
-            *) echo -e "${RED}[!] Enter the exact supported transport used on IRAN.${NC}" ;;
-        esac
+        read -r -p "FRP transport (exact value shown by IRAN: tcp/kcp/quic/websocket/wss): " FRP_TRANSPORT
+        case "$FRP_TRANSPORT" in tcp|kcp|quic|websocket|wss) break ;; *) echo -e "${RED}[!] Enter the exact supported transport used on IRAN.${NC}" ;; esac
     done
-    echo -e "${CYAN}The Iran server opens the public listeners/firewall. Enter the exact same forwarded-port list configured on IRAN; this list creates FRPC proxies on FOREIGN.${NC}"
+    echo -e "${CYAN}The Iran server opens the public listeners/firewall. Enter the exact same forwarded-port list configured on IRAN.${NC}"
     prompt_ports INPUT_PORTS "Same public forwarded ports as IRAN (comma-separated)"
     cli_setup_foreign --local-pub "$IP_FOREIGN" --remote-pub "$IP_IRAN" --frp-port "$SERVER_PORT" \
-        --token "$TOKEN" --local-gre "$LOCAL_GRE_SET" --peer-gre "$PEER_GRE_SET" \
-        --ports "$INPUT_PORTS" --frp-transport "$FRP_TRANSPORT"
+        --token "$TOKEN" --local-gre "$LOCAL_GRE_SET" --peer-gre "$PEER_GRE_SET" --ports "$INPUT_PORTS" --frp-transport "$FRP_TRANSPORT"
 }
 
 check_status() {
@@ -9328,32 +9383,29 @@ menu_backhaul() {
 # $1 = yes / no skips the question.
 setup_backhaul_iran_interactive() {
     pro_ok backhaul Backhaul || return 1
-    local use_gre="${1:-}" MYIP REMOTE_PUB PORT TOKEN TRANSPORT PORTS __in
-    local LOCAL_GRE="$IRAN_GRE_IP" PEER_GRE="$FOREIGN_GRE_IP"
-    local BH_ACCEPT_UDP=0 BH_UDP_PORT=""
+    local use_gre="${1:-}" FAMILY MYIP LOCAL_PUB REMOTE_PUB PORT TOKEN TRANSPORT PORTS __in
+    local LOCAL_GRE="$IRAN_GRE_IP" PEER_GRE="$FOREIGN_GRE_IP" BH_ACCEPT_UDP=0 BH_UDP_PORT=""
     if [[ -z "$use_gre" ]]; then
         echo "Run Backhaul over a GRE tunnel?"
         echo "  Yes: the foreign client uses the Iran GRE address when it works, with public-IP fallback."
         echo "  No:  Backhaul connects to the Iran public IP without GRE."
-        read -p "Use GRE? [Y/n]: " __in
+        read -r -p "Use GRE? [Y/n]: " __in
         [[ "$__in" =~ ^[Nn] ]] && use_gre=no || use_gre=yes
     fi
-    [[ "$use_gre" == "yes" ]] && echo -e "\n${YELLOW}=== IRAN SERVER: GRE + BACKHAUL ===${NC}" || echo -e "\n${YELLOW}=== IRAN SERVER: BACKHAUL (NO GRE) ===${NC}"
-    MYIP=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
-    [[ -z "$MYIP" ]] && MYIP=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
-    prompt_ip LOCAL_PUB "IRAN server public IP" "$MYIP"
-    prompt_ip REMOTE_PUB "FOREIGN client public IP" ""
+    [[ "$use_gre" == yes ]] && echo -e "\n${YELLOW}=== IRAN SERVER: GRE + BACKHAUL ===${NC}" || echo -e "\n${YELLOW}=== IRAN SERVER: BACKHAUL (NO GRE) ===${NC}"
+    prompt_ip_family FAMILY || return 1
+    MYIP=$(detect_public_ip "$FAMILY" 2>/dev/null || true)
+    prompt_endpoint_ip LOCAL_PUB "IRAN server public IP" "$FAMILY" "$MYIP"
+    prompt_endpoint_ip REMOTE_PUB "FOREIGN client public IP" "$FAMILY" ""
     prompt_port PORT "Backhaul server control port on IRAN" "$(gen_random_port)"
     prompt_backhaul_transport TRANSPORT
     AUTO_TOKEN=$(gen_token32)
     prompt_token TOKEN "Shared authentication token (copy exactly to FOREIGN)" "$AUTO_TOKEN"
-    if [[ "$use_gre" == "yes" ]]; then
-        echo -e "${GREEN}[OK] GRE inner addresses are automatic:${NC} Iran ${CYAN}${LOCAL_GRE}${NC} / Foreign ${CYAN}${PEER_GRE}${NC}"
-    fi
+    [[ "$use_gre" == yes ]] && echo -e "${GREEN}[OK] GRE inner addresses: Iran ${LOCAL_GRE} / Foreign ${PEER_GRE}; outer family IPv${FAMILY}.${NC}"
     prompt_backhaul_udp "$TRANSPORT"
-    echo -e "${CYAN}Backhaul port forwarding is configured on IRAN only. Use mapping syntax such as 443 or 443=8443; the left-hand port is public on Iran.${NC}"
+    echo -e "${CYAN}Backhaul port forwarding is configured on IRAN only. Use mappings such as 443 or 443=8443.${NC}"
     prompt_backhaul_ports PORTS
-    if [[ "$use_gre" == "yes" ]]; then
+    if [[ "$use_gre" == yes ]]; then
         setup_gre_backhaul_iran_server_noninteractive "$LOCAL_PUB" "$REMOTE_PUB" "$PORT" "$TOKEN" "$LOCAL_GRE" "$PEER_GRE" "$TRANSPORT" "$PORTS"
     else
         setup_backhaul_iran_server_noninteractive "$LOCAL_PUB" "$REMOTE_PUB" "$PORT" "$TOKEN" "$TRANSPORT" "$PORTS"
@@ -9367,14 +9419,14 @@ setup_backhaul_iran_no_gre_interactive() { setup_backhaul_iran_interactive no; }
 setup_backhaul_foreign_interactive() {
     foreign_first_allowed || return 1
     pro_ok backhaul Backhaul || return 1
-    local LOCAL_PUB REMOTE_PUB PORT TOKEN TRANSPORT UDP_PORT
+    local FAMILY LOCAL_PUB REMOTE_PUB PORT TOKEN TRANSPORT UDP_PORT
     local BH_ACCEPT_UDP=0 BH_UDP_PORT=""
-    LOCAL_PUB=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
-    [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
     echo -e "\n${YELLOW}=== FOREIGN SERVER: BACKHAUL CLIENT (NO GRE) ===${NC}"
-    prompt_ip LOCAL_PUB "FOREIGN server public IP" "$LOCAL_PUB"
-    prompt_ip REMOTE_PUB "IRAN server public IP" ""
-    prompt_port PORT "Backhaul control port (enter the exact value shown by IRAN)" ""
+    prompt_ip_family FAMILY || return 1
+    LOCAL_PUB=$(detect_public_ip "$FAMILY" 2>/dev/null || true)
+    prompt_endpoint_ip LOCAL_PUB "FOREIGN server public IP" "$FAMILY" "$LOCAL_PUB"
+    prompt_endpoint_ip REMOTE_PUB "IRAN server public IP (select the same family as IRAN)" "$FAMILY" ""
+    prompt_port PORT "Backhaul control port (exact value shown by IRAN)" ""
     prompt_backhaul_transport TRANSPORT required
     prompt_required TOKEN "Shared authentication token shown by IRAN"
     prompt_backhaul_udp "$TRANSPORT" required
@@ -9382,12 +9434,9 @@ setup_backhaul_foreign_interactive() {
         prompt_required UDP_PORT "UDP companion control port shown by IRAN"
         is_valid_port "$UDP_PORT" || { echo -e "${RED}[!] Invalid UDP companion port.${NC}"; return 1; }
     fi
-    echo -e "${CYAN}Forwarded service ports are defined on IRAN only. This client does not create a second mapping list.${NC}"
+    echo -e "${CYAN}Forwarded service ports are configured on IRAN only; this client does not create a second mapping list.${NC}"
     local args=(--local-pub "$LOCAL_PUB" --remote-pub "$REMOTE_PUB" --port "$PORT" --token "$TOKEN" --transport "$TRANSPORT")
-    if [[ "${BH_ACCEPT_UDP:-0}" == 1 ]]; then
-        args+=(--udp)
-        [[ "$TRANSPORT" == tcp || "$TRANSPORT" == udp ]] || args+=(--udp-port "$UDP_PORT")
-    fi
+    if [[ "${BH_ACCEPT_UDP:-0}" == 1 ]]; then args+=(--udp); [[ "$TRANSPORT" == tcp || "$TRANSPORT" == udp ]] || args+=(--udp-port "$UDP_PORT"); fi
     cli_setup_backhaul_foreign "${args[@]}"
 }
 
@@ -9395,29 +9444,25 @@ setup_backhaul_foreign_interactive() {
 setup_gre_backhaul_foreign_interactive() {
     foreign_first_allowed || return 1
     pro_ok backhaul Backhaul || return 1
-    local LOCAL_PUB REMOTE_PUB PORT TOKEN TRANSPORT UDP_PORT
-    local LOCAL_GRE="$FOREIGN_GRE_IP" PEER_GRE="$IRAN_GRE_IP"
-    local BH_ACCEPT_UDP=0 BH_UDP_PORT=""
-    LOCAL_PUB=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
-    [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
+    local FAMILY LOCAL_PUB REMOTE_PUB PORT TOKEN TRANSPORT UDP_PORT
+    local LOCAL_GRE="$FOREIGN_GRE_IP" PEER_GRE="$IRAN_GRE_IP" BH_ACCEPT_UDP=0 BH_UDP_PORT=""
     echo -e "\n${YELLOW}=== FOREIGN SERVER: GRE + BACKHAUL CLIENT ===${NC}"
-    prompt_ip LOCAL_PUB "FOREIGN server public IP" "$LOCAL_PUB"
-    prompt_ip REMOTE_PUB "IRAN server public IP" ""
-    prompt_port PORT "Backhaul control port (enter the exact value shown by IRAN)" ""
+    prompt_ip_family FAMILY || return 1
+    LOCAL_PUB=$(detect_public_ip "$FAMILY" 2>/dev/null || true)
+    prompt_endpoint_ip LOCAL_PUB "FOREIGN server public IP" "$FAMILY" "$LOCAL_PUB"
+    prompt_endpoint_ip REMOTE_PUB "IRAN server public IP (select the same family as IRAN)" "$FAMILY" ""
+    prompt_port PORT "Backhaul control port (exact value shown by IRAN)" ""
     prompt_backhaul_transport TRANSPORT required
     prompt_required TOKEN "Shared authentication token shown by IRAN"
-    echo -e "${GREEN}[OK] GRE inner addresses are automatic:${NC} Foreign ${CYAN}${LOCAL_GRE}${NC} / Iran ${CYAN}${PEER_GRE}${NC}"
+    echo -e "${GREEN}[OK] GRE inner addresses: Foreign ${LOCAL_GRE} / Iran ${PEER_GRE}; outer family IPv${FAMILY}.${NC}"
     prompt_backhaul_udp "$TRANSPORT" required
     if [[ "${BH_ACCEPT_UDP:-0}" == 1 && "$TRANSPORT" != tcp && "$TRANSPORT" != udp ]]; then
         prompt_required UDP_PORT "UDP companion control port shown by IRAN"
         is_valid_port "$UDP_PORT" || { echo -e "${RED}[!] Invalid UDP companion port.${NC}"; return 1; }
     fi
-    echo -e "${CYAN}Forwarded service ports are defined on IRAN only. This client uses the same control/transport/GRE settings and does not create a second mapping list.${NC}"
+    echo -e "${CYAN}Forwarded service ports are configured on IRAN only. No port mappings are created on FOREIGN.${NC}"
     local args=(--local-pub "$LOCAL_PUB" --remote-pub "$REMOTE_PUB" --port "$PORT" --token "$TOKEN" --local-gre "$LOCAL_GRE" --peer-gre "$PEER_GRE" --transport "$TRANSPORT")
-    if [[ "${BH_ACCEPT_UDP:-0}" == 1 ]]; then
-        args+=(--udp)
-        [[ "$TRANSPORT" == tcp || "$TRANSPORT" == udp ]] || args+=(--udp-port "$UDP_PORT")
-    fi
+    if [[ "${BH_ACCEPT_UDP:-0}" == 1 ]]; then args+=(--udp); [[ "$TRANSPORT" == tcp || "$TRANSPORT" == udp ]] || args+=(--udp-port "$UDP_PORT"); fi
     cli_setup_gre_backhaul_foreign "${args[@]}"
 }
 
@@ -9687,7 +9732,7 @@ page_status() {
 menu_setup() {
     local c
     while true; do
-        ui_menu c "Setup" "Select the server role. GRE addresses are automatic: Iran 10.10.10.2, Foreign 10.10.10.1. Start with Iran; Backhaul port mappings are configured on Iran." \
+        ui_menu c "Setup" "Select the server role. GRE addresses are automatic: Iran 10.79.0.2, Foreign 10.79.0.1. Start with Iran; Backhaul port mappings are configured on Iran." \
             "-|Iran server" \
             "1|GRE + FRP server|Create the GRE link and FRP listener; publish the public ports on Iran." \
             "2|GRE + Backhaul server [PRO]|Create GRE + Backhaul; define the forwarded ports on Iran." \
@@ -9719,7 +9764,10 @@ menu_setup() {
 show_iran_client_settings() {
     peer_list_pretty
     local pub port token gre_local gre_peer tr
-    pub=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
+    pub=$(cat "${CONFIG_DIR}/server_public_ip" 2>/dev/null | head -n1)
+    if [[ -z "$pub" ]]; then
+        pub=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
+    fi
     if [[ -f "${CONFIG_DIR}/frps.toml" ]]; then
         port=$(awk -F'=' '/^[[:space:]]*bindPort/{gsub(/[ " ]/,"",$2); print $2; exit}' "${CONFIG_DIR}/frps.toml")
         token=$(awk -F'"' '/auth\.token/{print $2; exit}' "${CONFIG_DIR}/frps.toml")
@@ -9794,7 +9842,7 @@ setup_bagher_foreign_interactive() {
 
 # ---------------------------------------------------------------- Bagher ----
 menu_bagher() {
-    local c R_IP R_PORT R_PORTS R_POOL m
+    local c R_IP R_PORT R_PORTS R_POOL R_FAMILY m
     while true; do
         ui_menu c "Bagher [PRO]" "$(cli_bagher status 2>&1)" \
             "1|Turn on|Forward ports to the foreign server over SSH (Bagher pool or direct SSH)." \
@@ -9809,22 +9857,24 @@ menu_bagher() {
         case "$c" in
             1)
                 ui_page "Bagher: turn on"
-                ui_ask R_IP "Foreign server IP"
+                ui_ask R_FAMILY "Public / SSH address family (4 or 6)" "4"
+                [[ "$R_FAMILY" == 4 || "$R_FAMILY" == 6 ]] || { echo -e "${RED}[!] Enter 4 for IPv4 or 6 for IPv6.${NC}"; ui_pause; continue; }
+                ui_ask R_IP "Foreign server IPv${R_FAMILY} address (or hostname)"
                 [[ -z "$R_IP" ]] && { ui_pause; continue; }
                 ui_ask R_PORT "Foreign SSH port" "22"
                 ui_ask m "Mode: 1 = Bagher pool [PRO], 2 = direct SSH" "1"
                 if [[ "$m" == "2" ]]; then
                     ui_ask R_PORTS "Public service ports to expose on IRAN" "443, 8443"
-                    cli_bagher enable --remote-host "$R_IP" --ssh-port "$R_PORT" --ports "$R_PORTS" --mode direct
+                    cli_bagher enable --remote-host "$R_IP" --ssh-port "$R_PORT" --family "$R_FAMILY" --ports "$R_PORTS" --mode direct
                 else
                     ui_ask R_FRP_PORT "Reverse FRP control port (copy this to FOREIGN)" "55400"
                     ui_ask R_PORTS "Public service ports to expose on IRAN (copy this list to FOREIGN)" "443, 8443"
                     ui_ask R_POOL "Pool size (use the same value on FOREIGN)" "25"
                     ui_ask R_UDP "Also expose UDP for these ports? (same choice on FOREIGN)" "n"
                     if [[ "$R_UDP" =~ ^[Yy] ]]; then
-                        cli_bagher enable --remote-host "$R_IP" --ssh-port "$R_PORT" --frp-port "$R_FRP_PORT" --ports "$R_PORTS" --mode bagher --pool-count "$R_POOL" --udp
+                        cli_bagher enable --remote-host "$R_IP" --ssh-port "$R_PORT" --family "$R_FAMILY" --frp-port "$R_FRP_PORT" --ports "$R_PORTS" --mode bagher --pool-count "$R_POOL" --udp
                     else
-                        cli_bagher enable --remote-host "$R_IP" --ssh-port "$R_PORT" --frp-port "$R_FRP_PORT" --ports "$R_PORTS" --mode bagher --pool-count "$R_POOL"
+                        cli_bagher enable --remote-host "$R_IP" --ssh-port "$R_PORT" --family "$R_FAMILY" --frp-port "$R_FRP_PORT" --ports "$R_PORTS" --mode bagher --pool-count "$R_POOL"
                     fi
                 fi
                 ui_pause
@@ -10322,16 +10372,16 @@ usage_cli() {
     cat <<EOF
 Usage:
   hashem                                    # terminal-only app: arrows, Enter, Esc
-  hashem setup-iran --local-pub IP --remote-pub IP [--frp-port N] [--token T] [--ports "443, 2083"] [--frp-transport tcp|kcp|quic|websocket|wss] [--force]  # GRE defaults: Iran 10.10.10.2, Foreign 10.10.10.1
-  hashem setup-foreign --local-pub IP --remote-pub IP --frp-port N --token T --ports "443, 2083" [--frp-transport tcp|kcp|quic|websocket|wss] [--force]  # GRE defaults: Foreign 10.10.10.1, Iran 10.10.10.2
-  hashem setup-backhaul-iran --remote-pub IP --port P [--transport T] [--token K] [--ports "..."] [--udp]
-  hashem setup-backhaul-foreign --local-pub IP --remote-pub IP --port P --token K [--transport T] [--udp [--udp-port P]]
-  hashem setup-gre-backhaul-iran --remote-pub IP --port P [--transport T] [--ports "..."] [--udp]  # GRE defaults: Iran 10.10.10.2, Foreign 10.10.10.1
-  hashem setup-gre-backhaul-foreign --local-pub IP --remote-pub IP --port P --token K [--transport T] [--udp [--udp-port P]]  # GRE defaults: Foreign 10.10.10.1, Iran 10.10.10.2
-  hashem add-backhaul-peer --remote-pub IP --port P --transport T --token K --ports "..." [--no-gre]
-  hashem add-peer --local-pub IP --remote-pub IP [--frp-port N] --token T --local-gre IP --peer-gre IP --ports "443, 2083" [--name LABEL]
+  hashem setup-iran --local-pub IPv4|IPv6 --remote-pub IPv4|IPv6 [--frp-port N] [--token T] [--ports "443, 2083"] [--frp-transport tcp|kcp|quic|websocket|wss] [--force]  # GRE defaults: Iran 10.79.0.2, Foreign 10.79.0.1
+  hashem setup-foreign --local-pub IPv4|IPv6 --remote-pub IPv4|IPv6 --frp-port N --token T --ports "443, 2083" [--frp-transport tcp|kcp|quic|websocket|wss] [--force]  # GRE defaults: Foreign 10.79.0.1, Iran 10.79.0.2
+  hashem setup-backhaul-iran --remote-pub IPv4|IPv6 --port P [--transport T] [--token K] [--ports "..."] [--udp]
+  hashem setup-backhaul-foreign --local-pub IPv4|IPv6 --remote-pub IPv4|IPv6 --port P --token K [--transport T] [--udp [--udp-port P]]
+  hashem setup-gre-backhaul-iran --remote-pub IPv4|IPv6 --port P [--transport T] [--ports "..."] [--udp]  # GRE defaults: Iran 10.79.0.2, Foreign 10.79.0.1
+  hashem setup-gre-backhaul-foreign --local-pub IPv4|IPv6 --remote-pub IPv4|IPv6 --port P --token K [--transport T] [--udp [--udp-port P]]  # GRE defaults: Foreign 10.79.0.1, Iran 10.79.0.2
+  hashem add-backhaul-peer --remote-pub IPv4|IPv6 --port P --transport T --token K --ports "..." [--no-gre]
+  hashem add-peer --local-pub IPv4|IPv6 --remote-pub IPv4|IPv6 [--frp-port N] --token T --local-gre IP --peer-gre IP --ports "443, 2083" [--name LABEL]
   hashem remove-peer --id N [--force] | edit-peer --id N [--name L] [--remote-pub IP] [--carrier C] [--ports "..."] | edit-peer-ports --id N --ports "443, 2083" | peer-list | peer-token --id N
-  hashem join-hub --engine frp|backhaul --remote-pub IP --port P --token K [--transport T] [--ports "..."] [--local-gre IP --peer-gre IP] [--name LABEL]
+  hashem join-hub --engine frp|backhaul --remote-pub IPv4|IPv6 --port P --token K [--transport T] [--ports "..."] [--local-gre IP --peer-gre IP] [--name LABEL]
   hashem leave-hub --id N | hubs
   hashem status | remove-tunnel [--force] | uninstall [--force]
   hashem logs | restart
@@ -10379,8 +10429,7 @@ cli_setup_iran() {
             *) echo -e "${RED}[!] Unknown flag: $1${NC}"; usage_cli; return 1 ;;
         esac
     done
-    LOCAL_PUB=${LOCAL_PUB:-$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')}
-    [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
+    LOCAL_PUB=${LOCAL_PUB:-$(detect_public_ip "$(ip_family_of "$REMOTE_PUB")" 2>/dev/null)}
     FRP_PORT=${FRP_PORT:-$(gen_random_port)}
     LOCAL_GRE=${LOCAL_GRE:-$IRAN_GRE_IP}
     PEER_GRE=${PEER_GRE:-$(gre_other_end "$LOCAL_GRE")}
@@ -10434,8 +10483,7 @@ cli_setup_foreign() {
         esac
     done
     foreign_first_allowed || return 1
-    LOCAL_PUB=${LOCAL_PUB:-$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')}
-    [[ -n "$LOCAL_PUB" ]] || LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
+    LOCAL_PUB=${LOCAL_PUB:-$(detect_public_ip "$(ip_family_of "$REMOTE_PUB")" 2>/dev/null)}
     FRP_PORT=${FRP_PORT:-$(gen_random_port)}
     LOCAL_GRE=${LOCAL_GRE:-$FOREIGN_GRE_IP}
     PEER_GRE=${PEER_GRE:-$IRAN_GRE_IP}
@@ -10470,14 +10518,21 @@ cli_setup_backhaul_iran() {
             --udp) BH_ACCEPT_UDP=1; shift ;;
             --udp-port) BH_ACCEPT_UDP=1; BH_UDP_PORT="$2"; shift 2 ;;
             --force) FORCE=1; shift ;;
-            -h|--help) echo 'Usage: hashem setup-backhaul-iran [--local-pub IP] [--remote-pub IP] --port P [--transport T] [--token K] [--ports "..."] [--udp]'; return 0 ;;
+            -h|--help) echo 'Usage: hashem setup-backhaul-iran [--local-pub IPv4|IPv6] [--remote-pub IPv4|IPv6] --port P [--transport T] [--token K] [--ports "..."] [--udp]'; return 0 ;;
             *) echo -e "${RED}[!] Unknown flag: $1${NC}"; return 1 ;;
         esac
     done
-    LOCAL_PUB=${LOCAL_PUB:-$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')}
-    [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
+    local FAMILY=4
+    if [[ -n "$REMOTE_PUB" ]]; then
+        FAMILY=$(ip_family_of "$REMOTE_PUB") || { echo -e "${RED}[!] Invalid remote IP: '$REMOTE_PUB'${NC}"; return 1; }
+    fi
+    LOCAL_PUB=${LOCAL_PUB:-$(detect_public_ip "$FAMILY" 2>/dev/null)}
     PORT=${PORT:-$(gen_random_port)}
     is_valid_ip_any "$LOCAL_PUB" || { echo -e "${RED}[!] Invalid local IP: '$LOCAL_PUB'${NC}"; return 1; }
+    if [[ -n "$REMOTE_PUB" ]]; then
+        is_valid_ip_any "$REMOTE_PUB" || { echo -e "${RED}[!] Invalid remote IP: '$REMOTE_PUB'${NC}"; return 1; }
+        require_same_ip_family "$LOCAL_PUB" "$REMOTE_PUB" "Backhaul public endpoints" || return 1
+    fi
     is_valid_port "$PORT" || { echo -e "${RED}[!] Invalid port: '$PORT'${NC}"; return 1; }
     if [[ -z "$TOKEN" ]]; then
         TOKEN=$(gen_token32)
@@ -10507,10 +10562,10 @@ cli_setup_backhaul_foreign() {
         esac
     done
     foreign_first_allowed || return 1
-    LOCAL_PUB=${LOCAL_PUB:-$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')}
-    [[ -n "$LOCAL_PUB" ]] || LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
+    LOCAL_PUB=${LOCAL_PUB:-$(detect_public_ip "$(ip_family_of "$REMOTE_PUB")" 2>/dev/null)}
     is_valid_ip_any "$LOCAL_PUB" || { echo -e "${RED}[!] Invalid local public IP: '$LOCAL_PUB'${NC}"; return 1; }
     is_valid_ip_any "$REMOTE_PUB" || { echo -e "${RED}[!] Invalid Iran public IP: '$REMOTE_PUB'${NC}"; return 1; }
+    require_same_ip_family "$LOCAL_PUB" "$REMOTE_PUB" "Backhaul public endpoints" || return 1
     is_valid_port "$PORT" || { echo -e "${RED}[!] Invalid Backhaul server port: '$PORT'${NC}"; return 1; }
     [[ -n "$TOKEN" ]] || { echo -e "${RED}[!] --token is required (enter the token printed by the Iran server).${NC}"; return 1; }
     case "$TRANSPORT" in tcpmux|tcp|wssmux|wsmux|wss|ws|udp) ;; *) echo -e "${RED}[!] Unsupported Backhaul transport '$TRANSPORT'.${NC}"; return 1 ;; esac
@@ -10543,8 +10598,7 @@ cli_setup_gre_backhaul_iran() {
             *) echo -e "${RED}[!] Unknown flag: $1${NC}"; return 1 ;;
         esac
     done
-    LOCAL_PUB=${LOCAL_PUB:-$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')}
-    [[ -z "$LOCAL_PUB" ]] && LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
+    LOCAL_PUB=${LOCAL_PUB:-$(detect_public_ip "$(ip_family_of "$REMOTE_PUB")" 2>/dev/null)}
     PORT=${PORT:-$(gen_random_port)}
     LOCAL_GRE=${LOCAL_GRE:-$IRAN_GRE_IP}
     PEER_GRE=${PEER_GRE:-$(gre_other_end "$LOCAL_GRE")}
@@ -10582,8 +10636,7 @@ cli_setup_gre_backhaul_foreign() {
         esac
     done
     foreign_first_allowed || return 1
-    LOCAL_PUB=${LOCAL_PUB:-$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')}
-    [[ -n "$LOCAL_PUB" ]] || LOCAL_PUB=$(curl -4 -sSL --max-time 5 https://api.ipify.org 2>/dev/null)
+    LOCAL_PUB=${LOCAL_PUB:-$(detect_public_ip "$(ip_family_of "$REMOTE_PUB")" 2>/dev/null)}
     validate_setup_common "$LOCAL_PUB" "$REMOTE_PUB" "$PORT" "$LOCAL_GRE" || return 1
     is_valid_ip "$PEER_GRE" || { echo -e "${RED}[!] Invalid Iran GRE IP: '$PEER_GRE'${NC}"; return 1; }
     [[ -n "$TOKEN" ]] || { echo -e "${RED}[!] --token is required (enter the token printed by the Iran server).${NC}"; return 1; }
@@ -10870,7 +10923,7 @@ cli_bagher() {
             ;;
         enable)
             shift
-            local REMOTE_HOST="" PORTS="443, 8443, 1020, 1030, 1040" SSH_PORT="22" USER="root" MODE="bagher" POOL_COUNT="25" FRP_PORT="55400" UDP=0
+            local REMOTE_HOST="" PORTS="443, 8443, 1020, 1030, 1040" SSH_PORT="22" USER="root" MODE="bagher" POOL_COUNT="25" FRP_PORT="55400" UDP=0 FAMILY=""
             while [[ $# -gt 0 ]]; do
                 case "$1" in
                     --remote-host|--remote-pub|-r) REMOTE_HOST="$2"; shift 2 ;;
@@ -10879,15 +10932,20 @@ cli_bagher() {
                     --pool-count) POOL_COUNT="$2"; shift 2 ;;
                     --frp-port) FRP_PORT="$2"; shift 2 ;;
                     --ssh-port) SSH_PORT="$2"; shift 2 ;;
+                    --family) FAMILY="$2"; shift 2 ;;
                     --user|-u) USER="$2"; shift 2 ;;
                     --udp) UDP=1; shift ;;
                     *) shift ;;
                 esac
             done
             if [[ -z "$REMOTE_HOST" ]]; then
-                echo -e "${RED}[!] --remote-host <IP> is required.${NC}"
+                echo -e "${RED}[!] --remote-host <IPv4|IPv6|hostname> is required.${NC}"
                 return 1
             fi
+            # An IP literal selects the family automatically; a hostname defaults
+            # to IPv4 unless --family 6 is explicitly supplied.
+            if [[ -z "$FAMILY" ]]; then FAMILY=$(ip_family_of "$REMOTE_HOST" 2>/dev/null || echo 4); fi
+            case "$FAMILY" in 4|ipv4|IPv4) FAMILY=4 ;; 6|ipv6|IPv6) FAMILY=6 ;; *) echo -e "${RED}[!] --family must be 4 or 6.${NC}"; return 1 ;; esac
             is_valid_port "$SSH_PORT" || { echo -e "${RED}[!] Invalid SSH port.${NC}"; return 1; }
             if [[ "$MODE" == "bagher" || "$MODE" == "frp_ssh" ]]; then
                 is_valid_port "$FRP_PORT" || { echo -e "${RED}[!] Invalid reverse FRP control port.${NC}"; return 1; }
@@ -10914,7 +10972,13 @@ cli_bagher() {
             local PUBKEY=$(cat /root/.ssh/hashem-fwd.pub)
             read -ra PORT_ARR <<< "$(expand_ports "$PORTS")"
 
-            local PORT_OPT=""
+            local PORT_OPT="" SSH_FAMILY_OPT="-4" REMOTE_FAMILY=""
+            [[ "$FAMILY" == 6 ]] && SSH_FAMILY_OPT="-6"
+            REMOTE_FAMILY=$(ip_family_of "$REMOTE_HOST" 2>/dev/null || true)
+            if [[ -n "$REMOTE_FAMILY" && "$REMOTE_FAMILY" != "$FAMILY" ]]; then
+                echo -e "${RED}[!] Remote SSH address is IPv${REMOTE_FAMILY}, but IPv${FAMILY} was selected.${NC}"
+                return 1
+            fi
             [[ "$SSH_PORT" != "22" && -n "$SSH_PORT" ]] && PORT_OPT="-p $SSH_PORT"
 
             systemctl disable --now hashem-ssh-fwd.service hashem-ssh-frps.service >/dev/null 2>&1 || true
@@ -10925,7 +10989,7 @@ cli_bagher() {
                 cat <<EOF > /etc/gre-panel/bagher/frps.toml
 bindAddr = "127.0.0.1"
 bindPort = ${FRP_PORT}
-proxyBindAddr = "0.0.0.0"
+proxyBindAddr = "$([[ "$FAMILY" == 6 ]] && echo '::' || echo '0.0.0.0')"
 auth.token = "hashem-bagher-sec"
 log.level = "warn"
 transport.tcpMux = false
@@ -10955,7 +11019,7 @@ After=network-online.target hashem-bagher-frps.service
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/bin/ssh -N -i /root/.ssh/hashem-fwd -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new -o TCPKeepAlive=yes -o Ciphers=aes128-gcm@openssh.com,chacha20-poly1305@openssh.com -R 127.0.0.1:${FRP_PORT}:127.0.0.1:${FRP_PORT} ${PORT_OPT} ${USER}@${REMOTE_HOST}
+ExecStart=/usr/bin/ssh ${SSH_FAMILY_OPT} -N -i /root/.ssh/hashem-fwd -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new -o TCPKeepAlive=yes -o Ciphers=aes128-gcm@openssh.com,chacha20-poly1305@openssh.com -R 127.0.0.1:${FRP_PORT}:127.0.0.1:${FRP_PORT} ${PORT_OPT} ${USER}@${REMOTE_HOST}
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
@@ -10967,12 +11031,12 @@ EOF
                 systemctl enable --now hashem-bagher-frps.service
                 systemctl enable --now hashem-bagher.service
                 mkdir -p /etc/gre-panel
-                python3 - "$REMOTE_HOST" "$SSH_PORT" "$FRP_PORT" "$PORTS" "$POOL_COUNT" "$UDP" <<'PYBAGHER'
+                python3 - "$REMOTE_HOST" "$SSH_PORT" "$FRP_PORT" "$PORTS" "$POOL_COUNT" "$UDP" "$FAMILY" <<'PYBAGHER'
 import json, os, sys
-remote, ssh, frp, ports, pool, udp = sys.argv[1:]
+remote, ssh, frp, ports, pool, udp, family = sys.argv[1:]
 p = "/etc/gre-panel/sshfwd.json"
 d = {"enabled": True, "mode": "bagher", "remote_host": remote,
-     "ssh_port": int(ssh), "frp_bind_port": int(frp),
+     "public_family": int(family), "ssh_port": int(ssh), "frp_bind_port": int(frp),
      "ports": [int(x) for x in ports.replace(",", " ").split() if x.isdigit()],
      "pool_count": int(pool), "udp": (udp == "1")}
 t = p + ".tmp"
@@ -10981,6 +11045,8 @@ os.chmod(t, 0o600); os.replace(t, p)
 PYBAGHER
                 hashem_ufw_release
                 echo -e "${GREEN}[OK] Bagher Engine [PRO] started and enabled.${NC}"
+                echo -e "  SSH endpoint family: IPv${CYAN}${FAMILY}${NC}"
+                echo -e "  Public proxy listener family on IRAN: IPv${CYAN}${FAMILY}${NC}"
                 echo -e "  SSH port on FOREIGN: ${CYAN}${SSH_PORT}${NC}"
                 echo -e "  Reverse FRP control port: ${CYAN}${FRP_PORT}${NC}"
                 echo -e "  Iran public listeners: ${CYAN}${PORTS}${NC}"
@@ -11026,10 +11092,11 @@ EOF_SVC
 systemctl daemon-reload && systemctl enable --now hashem-bagher-frpc.service
 EOF
             else
-                local FWD_ARGS=""
+                local FWD_ARGS="" LISTEN_ADDR="0.0.0.0"
+                [[ "$FAMILY" == 6 ]] && LISTEN_ADDR="[::]"
                 for p in "${PORT_ARR[@]}"; do
                     p=$(echo "$p" | tr -d ' ')
-                    [[ -n "$p" ]] && FWD_ARGS="$FWD_ARGS -L *:$p:127.0.0.1:$p"
+                    [[ -n "$p" ]] && FWD_ARGS="$FWD_ARGS -L ${LISTEN_ADDR}:$p:127.0.0.1:$p"
                 done
                 systemctl disable --now hashem-bagher-frps.service >/dev/null 2>&1 || true
                 cat <<EOF > /etc/systemd/system/hashem-bagher.service
@@ -11039,7 +11106,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/bin/ssh -N -i /root/.ssh/hashem-fwd -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new ${PORT_OPT} ${FWD_ARGS} ${USER}@${REMOTE_HOST}
+ExecStart=/usr/bin/ssh ${SSH_FAMILY_OPT} -N -i /root/.ssh/hashem-fwd -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=accept-new ${PORT_OPT} ${FWD_ARGS} ${USER}@${REMOTE_HOST}
 Restart=always
 RestartSec=3
 LimitNOFILE=1048576
@@ -11050,12 +11117,12 @@ EOF
                 systemctl daemon-reload
                 systemctl enable --now hashem-bagher.service
                 mkdir -p /etc/gre-panel
-                python3 - "$REMOTE_HOST" "$SSH_PORT" "$PORTS" <<'PYBAGHER'
+                python3 - "$REMOTE_HOST" "$SSH_PORT" "$PORTS" "$FAMILY" <<'PYBAGHER'
 import json, os, sys
-remote, ssh, ports = sys.argv[1:]
+remote, ssh, ports, family = sys.argv[1:]
 p = "/etc/gre-panel/sshfwd.json"
 d = {"enabled": True, "mode": "direct", "remote_host": remote,
-     "ssh_port": int(ssh), "ports": [int(x) for x in ports.replace(",", " ").split() if x.isdigit()],
+     "public_family": int(family), "ssh_port": int(ssh), "ports": [int(x) for x in ports.replace(",", " ").split() if x.isdigit()],
      "udp": False}
 t = p + ".tmp"
 with open(t, "w") as f: json.dump(d, f, indent=2)
@@ -11063,7 +11130,7 @@ os.chmod(t, 0o600); os.replace(t, p)
 PYBAGHER
                 hashem_ufw_release
                 echo -e "${GREEN}[OK] Direct SSH Forward carrier service started and enabled.${NC}"
-                echo -e "  SSH port on FOREIGN: ${CYAN}${SSH_PORT}${NC}"
+                echo -e "  SSH endpoint family: IPv${CYAN}${FAMILY}${NC}"
                 echo -e "  Iran public listeners: ${CYAN}${PORTS}${NC}"
 
                 echo -e "\n${YELLOW}=== Foreign authorized_keys Entry ===${NC}"
@@ -11123,7 +11190,7 @@ PYBAGHER
             echo -e "${GREEN}[OK] hashem_dnat cleared from nftables.${NC}"
             ;;
         *)
-            echo "Usage: hashem bagher [status|enable --remote-host IP [--mode bagher|direct] [--pool-count 25] [--frp-port 55400] [--ports \"...\"]|disable|start|stop|restart|logs|gen-key|clear-dnat]"
+            echo "Usage: hashem bagher [status|enable --remote-host IPv4|IPv6|hostname [--family 4|6] [--mode bagher|direct] [--pool-count 25] [--frp-port 55400] [--ports \"...\"]|disable|start|stop|restart|logs|gen-key|clear-dnat]"
             return 1
             ;;
     esac
@@ -11485,9 +11552,17 @@ cli_join_hub() {
     ID=$(hub_next_id)
     [[ "$ID" -ge 2 ]] || { echo -e "${RED}[!] A foreign server can serve at most 9 Iran hubs.${NC}"; return 1; }
     [[ -n "$NAME" ]] || NAME="hub-${ID}"
-    LOCAL_PUB=$(ip route get "$REMOTE_PUB" 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
-    [[ -n "$LOCAL_PUB" ]] || LOCAL_PUB=$(ip route get 1.1.1.1 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
-    is_valid_ip_any "$LOCAL_PUB" || { echo -e "${RED}[!] Could not detect this server's public IP; set its route first.${NC}"; return 1; }
+    local PUBLIC_FAMILY
+    PUBLIC_FAMILY=$(ip_family_of "$REMOTE_PUB") || { echo -e "${RED}[!] Invalid --remote-pub address family.${NC}"; return 1; }
+    if [[ "$PUBLIC_FAMILY" == 6 ]]; then
+        LOCAL_PUB=$(ip -6 route get "$REMOTE_PUB" 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
+        [[ -n "$LOCAL_PUB" ]] || LOCAL_PUB=$(detect_public_ip 6 2>/dev/null || true)
+    else
+        LOCAL_PUB=$(ip -4 route get "$REMOTE_PUB" 2>/dev/null | awk '/src/ {for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}')
+        [[ -n "$LOCAL_PUB" ]] || LOCAL_PUB=$(detect_public_ip 4 2>/dev/null || true)
+    fi
+    is_valid_ip_any "$LOCAL_PUB" || { echo -e "${RED}[!] Could not detect this server's IPv${PUBLIC_FAMILY} address; set its route first.${NC}"; return 1; }
+    require_same_ip_family "$LOCAL_PUB" "$REMOTE_PUB" "Hub public endpoints" || return 1
     if [[ "$ENGINE" == frp ]]; then
         case "$TRANSPORT" in
             quic) SPORT=$((PORT + 1)); (( SPORT > 65535 )) && SPORT=$((PORT - 1)) ;;
