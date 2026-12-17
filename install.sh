@@ -1729,6 +1729,10 @@ def hit(a):
     return sorted((u for u in used if u[0].overlaps(n)), key=lambda u: not u[2])
 if op == "free":
     c = [(os.environ["IRAN_D"], os.environ["FOREIGN_D"])]
+    # Dedicated 10.79.0.0/16 pool: one unique /30 per GRE link.
+    # Link 1: Iran .2 / Foreign .1; link 2: Iran .6 / Foreign .5; etc.
+    c += [("10.79.%d.%d" % (k // 64, (k % 64) * 4 + 2),
+           "10.79.%d.%d" % (k // 64, (k % 64) * 4 + 1)) for k in range(0, 16384)]
     c += [("10.1%d.0.2" % k, "10.1%d.0.1" % k) for k in range(1, 90)]
     c += [("172.30.%d.2" % k, "172.30.%d.1" % k) for k in range(1, 61)]
     c += [("192.168.%d.2" % k, "192.168.%d.1" % k) for k in range(191, 251)]
@@ -1774,8 +1778,19 @@ gre_other_end() {
     if (( d % 2 == 0 )); then echo "${a%.*}.$((d - 1))"; else echo "${a%.*}.$((d + 1))"; fi
 }
 
-# gre_default_pair: the pair a first tunnel gets when none is given: the one
-# it has now, else a free one. Prints "IRAN FOREIGN".
+# gre_pair_allocate: allocate a collision-free /30 for an additional GRE link.
+# Prints "IRAN FOREIGN"; copy this exact pair to the foreign endpoint.
+gre_pair_allocate() {
+    local pair
+    pair=$(gre_py free 2>/dev/null)
+    [[ -n "$pair" ]] || { echo -e "${RED}[!] No free GRE /30 pair is available.${NC}" >&2; return 1; }
+    read -r GRE_ALLOC_IRAN GRE_ALLOC_FOREIGN <<<"$pair"
+    is_valid_ip "$GRE_ALLOC_IRAN" && is_valid_ip "$GRE_ALLOC_FOREIGN" || return 1
+    printf '%s %s\n' "$GRE_ALLOC_IRAN" "$GRE_ALLOC_FOREIGN"
+}
+
+# gre_default_pair: use the active primary tunnel's pair, otherwise the first
+# collision-free /30. Prints "IRAN FOREIGN".
 gre_default_pair() {
     local f="" own
     if ip link show "$TUNNEL_NAME" >/dev/null 2>&1; then
@@ -2716,14 +2731,14 @@ backhaul_write_server_conf_v1() {
 bind_addr = "${BIND_ADDR}"
 transport = "${TRANSPORT}"
 token = "${TOKEN}"
-keepalive_period = 75
+keepalive_period = 30
 nodelay = true
-heartbeat = 40
+heartbeat = 20
 channel_size = 2048
 sniffer = false
 web_port = 0
 sniffer_log = ""
-log_level = "info"
+log_level = "warn"
 EOF
     if backhaul_udp_wanted "$TRANSPORT"; then
         echo "accept_udp = true" >> "$CONF_FILE"
@@ -2796,12 +2811,12 @@ transport = "${TRANSPORT}"
 token = "${TOKEN}"
 connection_pool = ${POOL}
 nodelay = true
-retry_interval = 3
-keepalive_period = 75
+retry_interval = 1
+keepalive_period = 30
 sniffer = false
 web_port = 0
 sniffer_log = ""
-log_level = "info"
+log_level = "warn"
 EOF
 }
 
@@ -3005,7 +3020,7 @@ backhaul_write_server_conf_v2() {
     fi
     {
         printf '[listener]\nbind_addr = "%s"\n\n' "$BIND_ADDR"
-        printf '[transport]\ntype = "%s"\nnodelay = true\nkeepalive_period = 75\n' "$TRANSPORT"
+        printf '[transport]\ntype = "%s"\nnodelay = true\nkeepalive_period = 30\n' "$TRANSPORT"
         backhaul_udp_wanted "$TRANSPORT" && printf 'accept_udp = true\n'
         printf '\n[security]\ntoken = "%s"\n\n' "$TOKEN"
         if [[ "$TRANSPORT" == *mux ]]; then
@@ -3014,7 +3029,7 @@ backhaul_write_server_conf_v2() {
         if [[ "$TRANSPORT" == "wss" || "$TRANSPORT" == "wssmux" ]]; then
             printf '[tls]\ntls_cert = "%s/server.crt"\ntls_key = "%s/server.key"\n\n' "$BACKHAUL_CONFIG_DIR" "$BACKHAUL_CONFIG_DIR"
         fi
-        printf '[logging]\nlog_level = "info"\n\n[ports]\nmapping = [\n'
+        printf '[logging]\nlog_level = "warn"\n\n[ports]\nmapping = [\n'
         local p
         IFS=', ' read -ra _ADDR <<< "$PORTS_LIST"
         for p in "${_ADDR[@]}"; do
@@ -3031,8 +3046,8 @@ backhaul_write_client_conf_v2() {
     POOL=$(backhaul_pool_size 2>/dev/null); [[ "$POOL" =~ ^[0-9]+$ ]] || POOL=8
     mkdir -p "$(dirname "$CONF_FILE")"
     {
-        printf '[dialer]\nremote_addr = "%s"\ndial_timeout = 10\nretry_interval = 3\n\n' "$REMOTE_ADDR"
-        printf '[transport]\ntype = "%s"\nconnection_pool = %s\nnodelay = true\nkeepalive_period = 75\n\n' "$TRANSPORT" "$POOL"
+        printf '[dialer]\nremote_addr = "%s"\ndial_timeout = 5\nretry_interval = 1\n\n' "$REMOTE_ADDR"
+        printf '[transport]\ntype = "%s"\nconnection_pool = %s\nnodelay = true\nkeepalive_period = 30\n\n' "$TRANSPORT" "$POOL"
         printf '[security]\ntoken = "%s"\n\n' "$TOKEN"
         if [[ "$TRANSPORT" == *mux ]]; then
             printf '[mux]\nmux_version = 1\n\n'
@@ -3040,8 +3055,70 @@ backhaul_write_client_conf_v2() {
         if [[ "$TRANSPORT" == "wss" || "$TRANSPORT" == "wssmux" ]]; then
             printf '[tls]\nsni = "%s"\n\n' "$(hostonly "$REMOTE_ADDR")"
         fi
-        printf '[logging]\nlog_level = "info"\n'
+        printf '[logging]\nlog_level = "warn"\n'
     } > "$CONF_FILE"
+}
+
+# Bring existing FRP control-channel timers in line with the new fast defaults.
+# FRP TCP multiplexing/encryption/compression and proxy limits are not modified here.
+frp_fast_apply_existing() {
+    local f changed=0 u
+    shopt -s nullglob
+    local files=(/etc/frp/frpc*.toml /etc/frp/frps*.toml)
+    shopt -u nullglob
+    for f in "${files[@]}"; do
+        [[ -f "$f" ]] || continue
+        cp -a "$f" "${f}.bak.hashem-speed" 2>/dev/null || true
+        local before after
+        before=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
+        sed -i -E \
+            -e 's/^[[:space:]]*transport\.heartbeatInterval[[:space:]]*=.*/transport.heartbeatInterval = 10/' \
+            -e 's/^[[:space:]]*transport\.heartbeatTimeout[[:space:]]*=.*/transport.heartbeatTimeout = 30/' \
+            -e 's/^[[:space:]]*transport\.dialServerTimeout[[:space:]]*=.*/transport.dialServerTimeout = 5/' \
+            -e 's/^[[:space:]]*transport\.tcpKeepalive[[:space:]]*=.*/transport.tcpKeepalive = 15/' "$f"
+        after=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
+        [[ "$before" != "$after" ]] && changed=1
+    done
+    if (( changed )); then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        while read -r u _; do
+            [[ "$u" == frpc*.service || "$u" == frps*.service ]] || continue
+            systemctl is-active --quiet "$u" && systemctl restart "$u" >/dev/null 2>&1 || true
+        done < <(systemctl list-units --type=service --all --no-legend 2>/dev/null)
+        echo -e "${GREEN}[OK] FRP control timers tuned; active FRP services restarted.${NC}"
+    fi
+}
+
+# Apply conservative low-overhead defaults to existing Backhaul configs.
+# Only timing/logging keys are changed; transport, TLS, token, ports and pools stay intact.
+backhaul_fast_apply_existing() {
+    local f changed=0 units=() u
+    shopt -s nullglob
+    local files=(/etc/backhaul/*.toml /etc/backhaul/*/*.toml /etc/gre-panel/*.toml)
+    shopt -u nullglob
+    for f in "${files[@]}"; do
+        [[ -f "$f" ]] || continue
+        cp -a "$f" "${f}.bak.hashem-speed" 2>/dev/null || true
+        local before after
+        before=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
+        sed -i -E \
+            -e 's/^[[:space:]]*keepalive_period[[:space:]]*=.*/keepalive_period = 30/' \
+            -e 's/^[[:space:]]*retry_interval[[:space:]]*=.*/retry_interval = 1/' \
+            -e 's/^[[:space:]]*heartbeat[[:space:]]*=.*/heartbeat = 20/' \
+            -e 's/^[[:space:]]*dial_timeout[[:space:]]*=.*/dial_timeout = 5/' \
+            -e 's/^[[:space:]]*log_level[[:space:]]*=[[:space:]]*"info".*/log_level = "warn"/' "$f"
+        after=$(sha256sum "$f" 2>/dev/null | awk '{print $1}')
+        [[ "$before" != "$after" ]] && changed=1
+    done
+    if (( changed )); then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        while read -r u _; do
+            [[ "$u" == backhaul-*.service ]] || continue
+            systemctl is-active --quiet "$u" && units+=("$u")
+        done < <(systemctl list-units --type=service --all --no-legend 2>/dev/null)
+        for u in "${units[@]}"; do systemctl restart "$u" >/dev/null 2>&1 || true; done
+        echo -e "${GREEN}[OK] Backhaul timing/logging tuned; active Backhaul services restarted.${NC}"
+    fi
 }
 
 backhaul_write_server_conf() {
@@ -4189,7 +4266,7 @@ auth.token = "${TOKEN}"
 $(frp_log_lines)
 $(perf_tcpmux_lines)
 transport.tcpKeepalive = 15
-transport.heartbeatTimeout = 45
+transport.heartbeatTimeout = 30
 transport.maxPoolCount = ${MAX_POOL}
 EOF
     chmod 600 "${CONFIG_DIR}/frps.toml" 2>/dev/null || true  # holds the auth token
@@ -4380,9 +4457,9 @@ loginFailExit = false
 $(frp_log_lines)
 transport.protocol = "${FRP_TRANSPORT}"
 $(perf_tcpmux_lines)
-transport.heartbeatInterval = 15
-transport.heartbeatTimeout = 45
-transport.dialServerTimeout = 10
+transport.heartbeatInterval = 10
+transport.heartbeatTimeout = 30
+transport.dialServerTimeout = 5
 transport.dialServerKeepalive = 15
 transport.poolCount = ${EFF_POOL}
 
@@ -5089,7 +5166,7 @@ auth.token = "${TOKEN}"
 $(frp_log_lines)
 $(perf_tcpmux_lines)
 transport.tcpKeepalive = 15
-transport.heartbeatTimeout = 45
+transport.heartbeatTimeout = 30
 transport.maxPoolCount = ${MAX_POOL}
 EOF
     chmod 600 "${CONFIG_DIR}/frps${SUF}.toml" 2>/dev/null || true  # holds the auth token
@@ -5143,7 +5220,7 @@ cli_add_peer() {
             --peer-gre) PEER_GRE="$2"; shift 2 ;;
             --ports) PORTS="$2"; shift 2 ;;
             --force) FORCE=1; shift ;;
-            -h|--help) echo 'Usage: hashem.sh add-peer --local-pub IP --remote-pub IP [--frp-port N] --token T --local-gre IP --peer-gre IP --ports "443, 2083" [--name LABEL] [--frp-transport tcp|kcp|quic|websocket|wss] [--force]'; return 0 ;;
+            -h|--help) echo 'Usage: hashem.sh add-peer --local-pub IP --remote-pub IP [--frp-port N] --token T [--local-gre IP --peer-gre IP] --ports "443, 2083" [--name LABEL] [--frp-transport tcp|kcp|quic|websocket|wss] [--force]'; return 0 ;;
             *) echo -e "${RED}[!] Unknown flag: $1${NC}"; return 1 ;;
         esac
     done
@@ -5154,9 +5231,9 @@ cli_add_peer() {
         *) echo -e "${RED}[!] Unknown --frp-transport '${PEER_FRP_TRANSPORT}' (want tcp, kcp, quic, websocket or wss).${NC}"; return 1 ;;
     esac
     FRP_PORT=${FRP_PORT:-$(gen_random_port)}
-    validate_setup_common "$LOCAL_PUB" "$REMOTE_PUB" "$FRP_PORT" "$LOCAL_GRE" || return 1
-    is_valid_ip "$PEER_GRE" || { echo -e "${RED}[!] Invalid peer GRE IP: '$PEER_GRE'${NC}"; return 1; }
-    [[ "$LOCAL_GRE" != "$PEER_GRE" ]] || { echo -e "${RED}[!] Local and peer GRE IPs must differ.${NC}"; return 1; }
+    is_valid_ip_any "$LOCAL_PUB" && is_valid_ip_any "$REMOTE_PUB" || { echo -e "${RED}[!] Invalid public endpoint IP.${NC}"; return 1; }
+    require_same_ip_family "$LOCAL_PUB" "$REMOTE_PUB" "GRE public endpoints" || return 1
+    is_valid_port "$FRP_PORT" || { echo -e "${RED}[!] Invalid FRP port: '$FRP_PORT'.${NC}"; return 1; }
     if grep -q "\"remote_pub\": *\"${REMOTE_PUB}\"" "$PEERS_FILE" 2>/dev/null; then
         echo -e "${RED}[!] Foreign IP ${REMOTE_PUB} is already used by another tunnel. You cannot add multiple tunnels to the exact same server.${NC}"; return 1
     fi
@@ -5169,6 +5246,17 @@ cli_add_peer() {
     local ID
     ID=$(peer_next_id)
     [[ "$ID" -ge 1 ]] || { echo -e "${RED}[!] Peer table full (max ${MAX_PEERS} foreign servers). Remove one first.${NC}"; return 1; }
+    if [[ -z "$LOCAL_GRE" && -z "$PEER_GRE" ]]; then
+        local ALLOC_PAIR
+        ALLOC_PAIR=$(gre_pair_allocate) || return 1
+        read -r LOCAL_GRE PEER_GRE <<<"$ALLOC_PAIR"
+        echo -e "${GREEN}[OK] Allocated GRE /30 for peer ${ID}: Iran ${LOCAL_GRE} / Foreign ${PEER_GRE}.${NC}"
+    elif [[ -z "$LOCAL_GRE" || -z "$PEER_GRE" ]]; then
+        echo -e "${RED}[!] Supply both GRE IPs or omit both for automatic allocation.${NC}"; return 1
+    fi
+    validate_setup_common "$LOCAL_PUB" "$REMOTE_PUB" "$FRP_PORT" "$LOCAL_GRE" || return 1
+    is_valid_ip "$PEER_GRE" || { echo -e "${RED}[!] Invalid peer GRE IP: '$PEER_GRE'${NC}"; return 1; }
+    [[ "$LOCAL_GRE" != "$PEER_GRE" ]] || { echo -e "${RED}[!] Local and peer GRE IPs must differ.${NC}"; return 1; }
     # port conflict: a remotePort can be served by only one frpc
     local USED entry CONFLICT=""
     USED=$(peer_ports_used)
@@ -5358,7 +5446,7 @@ cli_add_backhaul_peer() {
             --udp) BH_ACCEPT_UDP=1; shift ;;
             --udp-port) BH_ACCEPT_UDP=1; BH_UDP_PORT="$2"; shift 2 ;;
             --force) FORCE=1; shift ;;
-            -h|--help) echo 'Usage: hashem.sh add-backhaul-peer --remote-pub IP --port P --transport T --token K --ports "443, 10000-10050" [--no-gre] [--udp]'; return 0 ;;
+            -h|--help) echo 'Usage: hashem.sh add-backhaul-peer --remote-pub IP --port P --transport T --token K --ports "443, 10000-10050" [--local-gre IP --peer-gre IP] [--no-gre] [--udp]'; return 0 ;;
             *) echo -e "${RED}[!] Unknown flag: $1${NC}"; return 1 ;;
         esac
     done
@@ -5385,6 +5473,16 @@ cli_add_backhaul_peer() {
     local ID
     ID=$(peer_next_id)
     [[ "$ID" -ge 1 ]] || { echo -e "${RED}[!] Peer table full (max ${MAX_PEERS}).${NC}"; return 1; }
+    if [[ "$NO_GRE" -eq 0 ]]; then
+        if [[ -z "$LOCAL_GRE" && -z "$PEER_GRE" ]]; then
+            local ALLOC_PAIR
+            ALLOC_PAIR=$(gre_pair_allocate) || return 1
+            read -r LOCAL_GRE PEER_GRE <<<"$ALLOC_PAIR"
+            echo -e "${GREEN}[OK] Allocated GRE /30 for Backhaul peer ${ID}: Iran ${LOCAL_GRE} / Foreign ${PEER_GRE}.${NC}"
+        elif [[ -z "$LOCAL_GRE" || -z "$PEER_GRE" ]]; then
+            echo -e "${RED}[!] Supply both GRE IPs or omit both for automatic allocation.${NC}"; return 1
+        fi
+    fi
 
     # Control port check
     if ss -tln 2>/dev/null | grep -q ":${PORT} "; then
@@ -5731,7 +5829,8 @@ setup_iran_server() {
     echo -e "${YELLOW}       STEP 1: CONFIGURING IRAN SERVER (GRE + FRPS)  ${NC}"
     echo -e "${YELLOW}====================================================${NC}"
     local FAMILY MY_PUBLIC_IP IP_IRAN IP_FOREIGN BIND_PORT TOKEN AUTO_TOKEN
-    local LOCAL_GRE="$IRAN_GRE_IP" PEER_GRE="$FOREIGN_GRE_IP" FRP_TRANSPORT INPUT_PORTS
+    local GRE_PAIR LOCAL_GRE PEER_GRE FRP_TRANSPORT INPUT_PORTS
+    GRE_PAIR=$(gre_default_pair); read -r LOCAL_GRE PEER_GRE <<<"$GRE_PAIR"
     prompt_ip_family FAMILY || return 1
     MY_PUBLIC_IP=$(detect_public_ip "$FAMILY" 2>/dev/null || true)
     prompt_endpoint_ip IP_IRAN "IRAN server public IP" "$FAMILY" "$MY_PUBLIC_IP"
@@ -6901,6 +7000,13 @@ tune_apply() {
     tune_scale_values "$(tune_mem_mb)"
     tune_backup_once
     echo -e "${CYAN}[*] Optimizing network stack for tunnel throughput & stability...${NC}"
+    frp_fast_apply_existing
+    backhaul_fast_apply_existing
+    # User requested uncapped tunnel throughput: remove any FRP per-proxy cap.
+    perf_set_val bandwidth_limit_mb 0 1 >/dev/null 2>&1 || true
+    if [[ -f "${CONFIG_DIR}/frpc.toml" || -f "${CONFIG_DIR}/frps.toml" ]] || compgen -G "${CONFIG_DIR}/frps*.toml" >/dev/null; then
+        perf_apply >/dev/null 2>&1 || true
+    fi
 
     # 1. BBR congestion control + fq queuing (best for high-latency / lossy links)
     modprobe tcp_bbr >/dev/null 2>&1 || true
@@ -9384,7 +9490,8 @@ menu_backhaul() {
 setup_backhaul_iran_interactive() {
     pro_ok backhaul Backhaul || return 1
     local use_gre="${1:-}" FAMILY MYIP LOCAL_PUB REMOTE_PUB PORT TOKEN TRANSPORT PORTS __in
-    local LOCAL_GRE="$IRAN_GRE_IP" PEER_GRE="$FOREIGN_GRE_IP" BH_ACCEPT_UDP=0 BH_UDP_PORT=""
+    local GRE_PAIR LOCAL_GRE PEER_GRE BH_ACCEPT_UDP=0 BH_UDP_PORT=""
+    if [[ "${1:-}" != no ]]; then GRE_PAIR=$(gre_default_pair); read -r LOCAL_GRE PEER_GRE <<<"$GRE_PAIR"; fi
     if [[ -z "$use_gre" ]]; then
         echo "Run Backhaul over a GRE tunnel?"
         echo "  Yes: the foreign client uses the Iran GRE address when it works, with public-IP fallback."
@@ -9732,7 +9839,7 @@ page_status() {
 menu_setup() {
     local c
     while true; do
-        ui_menu c "Setup" "Select the server role. GRE addresses are automatic: Iran 10.79.0.2, Foreign 10.79.0.1. Start with Iran; Backhaul port mappings are configured on Iran." \
+        ui_menu c "Setup" "Select the server role. GRE uses a unique /30 from 10.79.0.0/16 per tunnel; first pair: Iran 10.79.0.2, Foreign 10.79.0.1. Start with Iran; port forwarding is configured on Iran." \
             "-|Iran server" \
             "1|GRE + FRP server|Create the GRE link and FRP listener; publish the public ports on Iran." \
             "2|GRE + Backhaul server [PRO]|Create GRE + Backhaul; define the forwarded ports on Iran." \
@@ -10378,8 +10485,8 @@ Usage:
   hashem setup-backhaul-foreign --local-pub IPv4|IPv6 --remote-pub IPv4|IPv6 --port P --token K [--transport T] [--udp [--udp-port P]]
   hashem setup-gre-backhaul-iran --remote-pub IPv4|IPv6 --port P [--transport T] [--ports "..."] [--udp]  # GRE defaults: Iran 10.79.0.2, Foreign 10.79.0.1
   hashem setup-gre-backhaul-foreign --local-pub IPv4|IPv6 --remote-pub IPv4|IPv6 --port P --token K [--transport T] [--udp [--udp-port P]]  # GRE defaults: Foreign 10.79.0.1, Iran 10.79.0.2
-  hashem add-backhaul-peer --remote-pub IPv4|IPv6 --port P --transport T --token K --ports "..." [--no-gre]
-  hashem add-peer --local-pub IPv4|IPv6 --remote-pub IPv4|IPv6 [--frp-port N] --token T --local-gre IP --peer-gre IP --ports "443, 2083" [--name LABEL]
+  hashem add-backhaul-peer --remote-pub IPv4|IPv6 --port P --transport T --token K --ports "..." [--local-gre IP --peer-gre IP] [--no-gre]  # omit both GRE flags to auto-allocate
+  hashem add-peer --local-pub IPv4|IPv6 --remote-pub IPv4|IPv6 [--frp-port N] --token T [--local-gre IP --peer-gre IP] --ports "443, 2083" [--name LABEL]  # omit both GRE flags to auto-allocate
   hashem remove-peer --id N [--force] | edit-peer --id N [--name L] [--remote-pub IP] [--carrier C] [--ports "..."] | edit-peer-ports --id N --ports "443, 2083" | peer-list | peer-token --id N
   hashem join-hub --engine frp|backhaul --remote-pub IPv4|IPv6 --port P --token K [--transport T] [--ports "..."] [--local-gre IP --peer-gre IP] [--name LABEL]
   hashem leave-hub --id N | hubs
@@ -10431,8 +10538,11 @@ cli_setup_iran() {
     done
     LOCAL_PUB=${LOCAL_PUB:-$(detect_public_ip "$(ip_family_of "$REMOTE_PUB")" 2>/dev/null)}
     FRP_PORT=${FRP_PORT:-$(gen_random_port)}
-    LOCAL_GRE=${LOCAL_GRE:-$IRAN_GRE_IP}
-    PEER_GRE=${PEER_GRE:-$(gre_other_end "$LOCAL_GRE")}
+    if [[ -z "$LOCAL_GRE" && -z "$PEER_GRE" ]]; then
+        GP=$(gre_default_pair); read -r LOCAL_GRE PEER_GRE <<<"$GP"
+    elif [[ -z "$LOCAL_GRE" || -z "$PEER_GRE" ]]; then
+        echo -e "${RED}[!] Supply both --local-gre and --peer-gre, or omit both for automatic allocation.${NC}"; return 1
+    fi
     validate_setup_common "$LOCAL_PUB" "$REMOTE_PUB" "$FRP_PORT" "$LOCAL_GRE" || return 1
     is_valid_ip "$PEER_GRE" || { echo -e "${RED}[!] Invalid peer GRE IP: '$PEER_GRE'${NC}"; return 1; }
     if [[ -z "$TOKEN" ]]; then
@@ -10600,8 +10710,11 @@ cli_setup_gre_backhaul_iran() {
     done
     LOCAL_PUB=${LOCAL_PUB:-$(detect_public_ip "$(ip_family_of "$REMOTE_PUB")" 2>/dev/null)}
     PORT=${PORT:-$(gen_random_port)}
-    LOCAL_GRE=${LOCAL_GRE:-$IRAN_GRE_IP}
-    PEER_GRE=${PEER_GRE:-$(gre_other_end "$LOCAL_GRE")}
+    if [[ -z "$LOCAL_GRE" && -z "$PEER_GRE" ]]; then
+        GP=$(gre_default_pair); read -r LOCAL_GRE PEER_GRE <<<"$GP"
+    elif [[ -z "$LOCAL_GRE" || -z "$PEER_GRE" ]]; then
+        echo -e "${RED}[!] Supply both --local-gre and --peer-gre, or omit both for automatic allocation.${NC}"; return 1
+    fi
     validate_setup_common "$LOCAL_PUB" "$REMOTE_PUB" "$PORT" "$LOCAL_GRE" || return 1
     is_valid_ip "$PEER_GRE" || { echo -e "${RED}[!] Invalid peer GRE IP: '$PEER_GRE'${NC}"; return 1; }
     if [[ -z "$TOKEN" ]]; then
@@ -11459,7 +11572,7 @@ hub_write_frpc() {
         printf 'serverAddr = "%s"\nserverPort = %s\nauth.method = "token"\nauth.token = "%s"\nloginFailExit = false\n' "$addr" "$port" "$tok"
         printf 'transport.protocol = "%s"\n' "$tr"
         perf_tcpmux_lines; echo  # it ends without a newline
-        printf 'transport.heartbeatInterval = 15\ntransport.heartbeatTimeout = 45\ntransport.dialServerTimeout = 10\ntransport.dialServerKeepalive = 15\ntransport.poolCount = %s\n\n' "$pool"
+        printf 'transport.heartbeatInterval = 10\ntransport.heartbeatTimeout = 30\ntransport.dialServerTimeout = 5\ntransport.dialServerKeepalive = 15\ntransport.poolCount = %s\n\n' "$pool"
         for p in $ports; do
             printf '[[proxies]]\nname = "tcp_%s"\ntype = "tcp"\nlocalIP = "%s"\nlocalPort = %s\nremotePort = %s\n' "$p" "$relay" "$p" "$p"
             [[ "$pp" == v1 || "$pp" == v2 ]] && printf 'transport.proxyProtocolVersion = "%s"\n' "$pp"
